@@ -3,7 +3,7 @@ import 'dart:isolate';
 import 'package:path/path.dart' as p;
 
 import '../storage/database.dart';
-import '../storage/models.dart';
+import 'cached_scan.dart';
 import 'disk_scanner.dart';
 
 /// Configuration sent to the scan worker isolate.
@@ -12,8 +12,6 @@ class ScanWorkerConfig {
   final String dbPath;
   final String targetPath;
   final int scanId;
-  final String rootPath;
-  final int depthOffset;
   final List<String> collapsedDirs;
 
   ScanWorkerConfig({
@@ -21,8 +19,6 @@ class ScanWorkerConfig {
     required this.dbPath,
     required this.targetPath,
     required this.scanId,
-    required this.rootPath,
-    required this.depthOffset,
     this.collapsedDirs = const [],
   });
 }
@@ -49,67 +45,35 @@ class ScanWorkerError extends ScanWorkerMessage {
 
 /// Entry point for the scan worker isolate.
 ///
-/// Opens its own DB connection, runs the full scan (delete old subtree,
-/// insert entries, finalize sizes), and sends progress back via SendPort.
+/// Opens its own DB connection, so that reading in the main isolate goes on
+/// while the result is written.
 @pragma('vm:entry-point')
 Future<void> scanWorkerEntry(ScanWorkerConfig config) async {
   final sendPort = config.sendPort;
 
   DiskDatabase? db;
   try {
-    // Open a separate DB connection (schema already initialized by main)
-    db = DiskDatabase.open(config.dbPath, true);
-    final scanId = config.scanId;
-    final targetPath = config.targetPath;
-    final rootPath = config.rootPath;
-    final depthOffset = config.depthOffset;
-
-    // Delete existing subtree in the worker (sole writer)
-    db.deleteSubtree(scanId, targetPath);
-
-    final writer = db.batchWriter(scanId);
-    final scanner = DiskScanner(collapsedDirs: config.collapsedDirs);
-
-    // Insert root entry for the scanned subfolder
-    writer.add(FileEntry(
-      path: targetPath,
-      isDirectory: true,
-      size: 0,
-      depth: depthOffset,
-      parentPath: p.dirname(targetPath),
-    ));
-
-    final result = await scanner.scan(
-      targetPath,
-      onEntry: (entry) {
-        writer.add(FileEntry(
-          path: entry.path,
-          isDirectory: entry.isDirectory,
-          size: entry.size,
-          depth: entry.depth + depthOffset,
-          parentPath: entry.parentPath,
-        ));
-      },
+    db = DiskDatabase.open(config.dbPath);
+    final result = await scanIntoCache(
+      db,
+      config.targetPath,
+      DiskScanner(collapsedDirs: config.collapsedDirs),
+      scanId: config.scanId,
       onProgress: (progress) {
-        sendPort.send(ScanWorkerProgress(
-          filesScanned: progress.filesScanned,
-          bytesScanned: progress.bytesScanned,
-        ));
+        sendPort.send(
+          ScanWorkerProgress(
+            filesScanned: progress.filesScanned,
+            bytesScanned: progress.bytesScanned,
+          ),
+        );
       },
     );
-
-    // Flush remaining writes
-    writer.dispose();
-
-    // Finalize: update sizes and totals in one logical unit
-    db.updateEntrySize(scanId, targetPath, result.totalSize);
-    db.recalculateAncestorSizes(scanId, targetPath, rootPath);
-    db.recomputeScanTotals(scanId);
-
-    sendPort.send(ScanWorkerDone(
-      totalSize: result.totalSize,
-      fileCount: result.fileCount,
-    ));
+    sendPort.send(
+      ScanWorkerDone(
+        totalSize: result.tree.totalSize,
+        fileCount: result.tree.fileCount,
+      ),
+    );
   } catch (e) {
     sendPort.send(ScanWorkerError(e.toString()));
   } finally {
@@ -125,8 +89,6 @@ Future<ScanWorkerHandle> launchScanWorker({
   required String dbPath,
   required String targetPath,
   required int scanId,
-  required String rootPath,
-  required int depthOffset,
   List<String> collapsedDirs = const [],
 }) async {
   final receivePort = ReceivePort();
@@ -138,8 +100,6 @@ Future<ScanWorkerHandle> launchScanWorker({
     dbPath: dbPath,
     targetPath: targetPath,
     scanId: scanId,
-    rootPath: rootPath,
-    depthOffset: depthOffset,
     collapsedDirs: collapsedDirs,
   );
 

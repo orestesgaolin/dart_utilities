@@ -35,7 +35,15 @@ class TreeRenderer {
           : '0.0';
       final bar = _buildBar(entry.size, totalSize);
 
-      buf.writeln('$prefix$icon ${entry.name.padRight(30)} $size  $bar  $pct%');
+      final marker = entry.isDuplicate
+          ? '  (duplicate, counted elsewhere)'
+          : entry.isUnreadable
+          ? '  (no permission)'
+          : '';
+
+      buf.writeln(
+        '$prefix$icon ${entry.name.padRight(30)} $size  $bar  $pct%$marker',
+      );
     }
 
     if (remaining > 0) {
@@ -53,6 +61,7 @@ class TreeRenderer {
     required int fileCount,
     required int dirCount,
     required DateTime scannedAt,
+    List<String> notes = const [],
   }) {
     final buf = StringBuffer();
     buf.writeln('');
@@ -61,6 +70,9 @@ class TreeRenderer {
     buf.writeln('  Total size:  ${SizeFormatter.format(totalSize)}');
     buf.writeln('  Files:       $fileCount');
     buf.writeln('  Directories: $dirCount');
+    for (final note in notes) {
+      buf.writeln('  $note');
+    }
     buf.writeln('  Scanned at:  ${_formatDate(scannedAt)}');
     buf.writeln('  ${'─' * 60}');
     buf.writeln('');

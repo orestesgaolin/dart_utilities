@@ -1,11 +1,13 @@
 import 'dart:io';
 
 import 'package:args/command_runner.dart';
-import 'package:path/path.dart' as p;
 
+import '../display/scan_notes.dart';
 import '../display/size_formatter.dart';
 import '../display/tree_renderer.dart';
 import '../storage/database.dart';
+import 'open_cache.dart';
+import 'target_path.dart';
 
 /// Visualizes cached disk usage data as a tree.
 class ShowCommand extends Command<void> {
@@ -57,7 +59,7 @@ class ShowCommand extends Command<void> {
 
   @override
   Future<void> run() async {
-    final db = DiskDatabase.open();
+    final db = openCache();
     try {
       if (argResults!.flag('all')) {
         _showAllScans(db);
@@ -66,7 +68,7 @@ class ShowCommand extends Command<void> {
 
       final rest = argResults!.rest;
       final targetPath = rest.isEmpty ? Directory.current.path : rest.first;
-      final absPath = p.canonicalize(targetPath);
+      final absPath = resolveTargetPath(targetPath);
 
       // Find the relevant scan
       var scan = db.getLatestScan(absPath);
@@ -94,9 +96,10 @@ class ShowCommand extends Command<void> {
       stdout.write(TreeRenderer.renderHeader(
         rootPath: absPath,
         totalSize: totalSize,
-        fileCount: scan.fileCount,
-        dirCount: scan.dirCount,
+        fileCount: rootEntry?.fileCount ?? scan.fileCount,
+        dirCount: rootEntry?.dirCount ?? scan.dirCount,
         scannedAt: scan.scannedAt,
+        notes: absPath == scan.rootPath ? ScanNotes.describe(scan) : const [],
       ));
 
       if (scan.isPartial) {
@@ -141,19 +144,13 @@ class ShowCommand extends Command<void> {
       parentPath: parentPath,
       sortBy: sortBy,
       directoriesOnly: dirsOnly,
-      minSize: minSize,
-      limit: top,
+      minSize: minSize ?? 0,
     );
 
-    // Filter to only direct children
-    final directChildren = entries
-        .where((e) => e.parentPath == parentPath)
-        .toList();
-
-    if (directChildren.isEmpty) return;
+    if (entries.isEmpty) return;
 
     stdout.write(TreeRenderer.renderTree(
-      entries: directChildren,
+      entries: entries,
       totalSize: totalSize,
       indent: currentDepth,
       maxItems: top,
@@ -161,7 +158,7 @@ class ShowCommand extends Command<void> {
 
     // Recurse into subdirectories
     if (currentDepth + 1 < maxDepth) {
-      for (final entry in directChildren) {
+      for (final entry in entries.take(top ?? entries.length)) {
         if (entry.isDirectory) {
           _printLevel(
             db: db,

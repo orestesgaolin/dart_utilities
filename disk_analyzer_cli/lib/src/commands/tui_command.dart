@@ -2,11 +2,11 @@ import 'dart:io';
 
 import 'package:args/command_runner.dart';
 import 'package:nocterm/nocterm.dart';
-import 'package:path/path.dart' as p;
 
 import '../config.dart';
 import '../display/tui_app.dart';
-import '../storage/database.dart';
+import 'open_cache.dart';
+import 'target_path.dart';
 
 /// Launches an interactive TUI for exploring disk usage.
 class TuiCommand extends Command<void> {
@@ -20,9 +20,13 @@ class TuiCommand extends Command<void> {
   Future<void> run() async {
     final rest = argResults!.rest;
     final targetPath = rest.isEmpty ? Directory.current.path : rest.first;
-    final absPath = p.canonicalize(targetPath);
+    final absPath = resolveTargetPath(targetPath);
 
-    final db = DiskDatabase.open();
+    // Opening a folder updates the cache. While a background scan is writing,
+    // skip that instead of freezing the UI.
+    final db = openCache(
+      busyTimeout: const Duration(milliseconds: 50),
+    );
     final config = AnalyzerConfig.load();
 
     // Find the relevant scan

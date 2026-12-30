@@ -5,8 +5,10 @@ import 'package:nocterm/nocterm.dart';
 import 'package:path/path.dart' as p;
 
 import '../config.dart';
+import '../display/scan_notes.dart';
 import '../display/size_formatter.dart';
 import '../display/treemap_view.dart';
+import '../scanner/directory_lister.dart';
 import '../scanner/scan_worker.dart';
 import '../storage/database.dart';
 import '../storage/models.dart';
@@ -18,6 +20,8 @@ class _DisplayEntry {
   final bool isDirectory;
   final int size;
   final bool isScanned;
+  final bool isDuplicate;
+  final bool isUnreadable;
 
   _DisplayEntry({
     required this.path,
@@ -25,6 +29,8 @@ class _DisplayEntry {
     required this.isDirectory,
     required this.size,
     required this.isScanned,
+    this.isDuplicate = false,
+    this.isUnreadable = false,
   });
 
   /// Create from a cached DB entry (always scanned).
@@ -34,6 +40,8 @@ class _DisplayEntry {
     isDirectory: e.isDirectory,
     size: e.size,
     isScanned: true,
+    isDuplicate: e.isDuplicate,
+    isUnreadable: e.isUnreadable,
   );
 }
 
@@ -61,7 +69,10 @@ class _DiskUsageAppState extends State<DiskUsageApp> {
   List<_DisplayEntry> _entries = [];
   int _selectedIndex = 0;
   FileEntry? _currentEntry;
-  late int _rootTotalSize;
+
+  /// Totals of the whole scan that is being browsed.
+  ScanRecord? _scan;
+  final _lister = DirectoryLister();
   final _scrollController = ScrollController();
   final _collapsedDirController = TextEditingController();
 
@@ -107,35 +118,39 @@ class _DiskUsageAppState extends State<DiskUsageApp> {
     super.initState();
     _pathStack = [component.rootPath];
 
-    final scan =
-        component.db.getLatestScan(component.rootPath) ??
-        component.db.findScanContaining(component.rootPath);
-    _rootTotalSize = scan?.totalSize ?? 0;
-
     _loadEntries(component.rootPath);
   }
 
   /// Loads entries for [path]. If [selectPath] is given, the entry with that
   /// path will be selected (useful to keep focus after a rescan moves items).
   void _loadEntries(String path, {String? selectPath}) {
-    _currentEntry = component.db.getEntry(component.scanId, path);
-
-    final dbEntries = component.db.queryEntries(
-      scanId: component.scanId,
-      parentPath: path,
-      sortBy: 'size',
-      descending: true,
+    // Files and folders may have been added or deleted since the scan.
+    final changes = component.db.refreshDirectory(
+      component.scanId,
+      path,
+      _lister,
     );
 
-    // Build display entries from DB and track cached paths
-    final cachedPaths = <String>{};
-    final displayEntries = <_DisplayEntry>[];
-    for (final e in dbEntries) {
-      cachedPaths.add(e.path);
-      displayEntries.add(_DisplayEntry.fromDb(e));
-    }
+    _scan = component.db.getScan(component.scanId);
+    _currentEntry = component.db.getEntry(component.scanId, path);
+    final unknownFolders = changes.unknownFolders.toList()..sort();
+    final unsavedFiles = changes.unsavedFiles.toList()
+      ..sort((a, b) => b.size.compareTo(a.size));
 
-    _entries = displayEntries;
+    _entries = [
+      ...component.db
+          .queryEntries(scanId: component.scanId, parentPath: path)
+          .map(_DisplayEntry.fromDb),
+      for (final name in unknownFolders)
+        _DisplayEntry(
+          path: p.join(path, name),
+          name: name,
+          isDirectory: true,
+          size: 0,
+          isScanned: false,
+        ),
+      ...unsavedFiles.map(_DisplayEntry.fromDb),
+    ];
 
     // Restore selection to the requested path, or reset to top
     if (selectPath != null) {
@@ -149,121 +164,12 @@ class _DiskUsageAppState extends State<DiskUsageApp> {
     } else {
       _scrollToSelected();
     }
-
-    // Async: discover entries on disk, auto-add files, prune stale entries
-    _syncWithDisk(path, cachedPaths);
-  }
-
-  /// Lists the actual directory on disk, adds unscanned files to the DB,
-  /// removes stale DB entries for files/dirs that no longer exist, and
-  /// appends unscanned directories to the display list.
-  Future<void> _syncWithDisk(String parentPath, Set<String> cachedPaths) async {
-    final dir = Directory(parentPath);
-    if (!dir.existsSync()) return;
-
-    try {
-      final diskPaths = <String>{};
-      final unscannedDirs = <_DisplayEntry>[];
-
-      // Get parent depth to calculate child depth
-      final parentDepth = component.db.getEntryDepth(
-        component.scanId,
-        parentPath,
-      );
-      final childDepth = (parentDepth ?? 0) + 1;
-
-      await for (final entity in dir.list(followLinks: false)) {
-        diskPaths.add(entity.path);
-
-        if (!cachedPaths.contains(entity.path)) {
-          final stat = entity.statSync();
-          final isDir = stat.type == FileSystemEntityType.directory;
-
-          if (!isDir) {
-            // Auto-add unscanned files to the DB
-            component.db.insertEntry(
-              component.scanId,
-              FileEntry(
-                path: entity.path,
-                isDirectory: false,
-                size: stat.size,
-                depth: childDepth,
-                parentPath: parentPath,
-              ),
-            );
-          } else {
-            // Collect unscanned dirs for display (not auto-added)
-            unscannedDirs.add(
-              _DisplayEntry(
-                path: entity.path,
-                name: p.basename(entity.path),
-                isDirectory: true,
-                size: 0,
-                isScanned: false,
-              ),
-            );
-          }
-        }
-      }
-
-      // Prune stale DB entries (files/dirs that no longer exist on disk)
-      for (final cached in cachedPaths) {
-        if (!diskPaths.contains(cached)) {
-          component.db.deleteEntry(component.scanId, cached);
-        }
-      }
-
-      if (!mounted) return;
-
-      // Check if any files were added or removed
-      final filesChanged =
-          cachedPaths.difference(diskPaths).isNotEmpty ||
-          diskPaths.difference(cachedPaths).any((path) {
-            try {
-              return !FileSystemEntity.isDirectorySync(path);
-            } catch (_) {
-              return false;
-            }
-          });
-
-      if (filesChanged) {
-        // Re-read from DB to pick up auto-added files and pruned entries
-        final refreshed = component.db.queryEntries(
-          scanId: component.scanId,
-          parentPath: parentPath,
-          sortBy: 'size',
-          descending: true,
-        );
-        final refreshedDisplay = refreshed.map(_DisplayEntry.fromDb).toList();
-
-        // Preserve selection by path
-        final currentSelectedPath = _entries.isNotEmpty
-            ? _entries[_selectedIndex].path
-            : null;
-
-        setState(() {
-          _entries = [...refreshedDisplay, ...unscannedDirs];
-          if (currentSelectedPath != null) {
-            final idx = _entries.indexWhere(
-              (e) => e.path == currentSelectedPath,
-            );
-            if (idx >= 0) _selectedIndex = idx;
-          }
-        });
-      } else if (unscannedDirs.isNotEmpty) {
-        unscannedDirs.sort((a, b) => a.name.compareTo(b.name));
-        setState(() {
-          _entries = [..._entries, ...unscannedDirs];
-        });
-      }
-    } catch (_) {
-      // Permission errors — silently ignore
-    }
   }
 
   @override
   void dispose() {
     _progressThrottle?.cancel();
+    _lister.dispose();
     _scrollController.dispose();
     _collapsedDirController.dispose();
     super.dispose();
@@ -362,14 +268,6 @@ class _DiskUsageAppState extends State<DiskUsageApp> {
     _activeScanPath = targetPath;
     if (mounted) setState(() => _statusMessage = _buildQueueStatus());
 
-    // Calculate depth offset relative to the scan root
-    final scan =
-        component.db.getLatestScan(component.rootPath) ??
-        component.db.findScanContaining(component.rootPath);
-    final rootPath = scan?.rootPath ?? component.rootPath;
-    final depthOffset =
-        targetPath.split('/').length - rootPath.split('/').length;
-
     // Start throttle timer for progress updates (250ms)
     _progressThrottle?.cancel();
     _progressThrottle = Timer.periodic(Duration(milliseconds: 250), (_) {
@@ -391,8 +289,6 @@ class _DiskUsageAppState extends State<DiskUsageApp> {
       dbPath: component.db.dbPath,
       targetPath: targetPath,
       scanId: component.scanId,
-      rootPath: rootPath,
-      depthOffset: depthOffset,
       collapsedDirs: component.config.collapsedDirs,
     ).then((handle) {
       handle.listen(
@@ -403,11 +299,6 @@ class _DiskUsageAppState extends State<DiskUsageApp> {
           _progressThrottle?.cancel();
           _pendingProgress = null;
 
-          final updatedScan =
-              component.db.getLatestScan(rootPath) ??
-              component.db.findScanContaining(rootPath);
-          _rootTotalSize = updatedScan?.totalSize ?? _rootTotalSize;
-
           if (mounted) {
             setState(() {
               _statusMessage =
@@ -415,14 +306,11 @@ class _DiskUsageAppState extends State<DiskUsageApp> {
                   '${SizeFormatter.format(result.totalSize)} '
                   '(${result.fileCount} files)';
 
-              // Refresh the view if we're looking at the scanned folder's parent
-              final scanParent = p.dirname(targetPath);
-              if (scanParent == _currentPath) {
-                final selectedPath = _entries.isNotEmpty
-                    ? _entries[_selectedIndex].path
-                    : null;
-                _loadEntries(_currentPath, selectPath: selectedPath);
-              }
+              // Sizes of all folders above the scanned one may have changed
+              final selectedPath = _entries.isNotEmpty
+                  ? _entries[_selectedIndex].path
+                  : null;
+              _loadEntries(_currentPath, selectPath: selectedPath);
             });
 
             // Keep the treemap in sync with the updated (bubbled-up) sizes.
@@ -456,7 +344,7 @@ class _DiskUsageAppState extends State<DiskUsageApp> {
 
   @override
   Component build(BuildContext context) {
-    final currentSize = _currentEntry?.size ?? _rootTotalSize;
+    final currentSize = _currentEntry?.size ?? _scan?.totalSize ?? 0;
 
     return Focusable(
       focused: true,
@@ -641,6 +529,10 @@ class _DiskUsageAppState extends State<DiskUsageApp> {
               )
               .join(' \u{203a} ')
         : _currentPath;
+    final scan = _scan;
+    final notes = scan != null && scan.rootPath == _currentPath
+        ? ScanNotes.summarize(scan)
+        : null;
 
     return Padding(
       padding: EdgeInsets.symmetric(horizontal: 1),
@@ -663,6 +555,13 @@ class _DiskUsageAppState extends State<DiskUsageApp> {
             '(${_entries.length} items)',
             style: TextStyle(color: Colors.white),
           ),
+          if (notes != null)
+            Text(
+              notes,
+              style: TextStyle(color: Colors.gray),
+              overflow: TextOverflow.ellipsis,
+              maxLines: 1,
+            ),
           if (_statusMessage != null)
             Text(
               _statusMessage!,
@@ -685,6 +584,10 @@ class _DiskUsageAppState extends State<DiskUsageApp> {
       icon = '\u{1f504}';
     } else if (isQueued) {
       icon = '\u{23f3}';
+    } else if (entry.isUnreadable) {
+      icon = '\u{1f512}';
+    } else if (entry.isDuplicate) {
+      icon = '\u{1f517}';
     } else if (entry.isDirectory) {
       icon = entry.isScanned ? '\u{1f4c1}' : '\u{1f4c2}';
     } else {

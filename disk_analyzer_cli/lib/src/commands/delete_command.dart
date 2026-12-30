@@ -4,7 +4,10 @@ import 'package:args/command_runner.dart';
 import 'package:path/path.dart' as p;
 
 import '../display/size_formatter.dart';
-import '../storage/database.dart';
+import '../scanner/directory_lister.dart';
+import '../scanner/disk_scanner.dart';
+import 'open_cache.dart';
+import 'target_path.dart';
 
 /// Deletes files or folders with confirmation.
 class DeleteCommand extends Command<void> {
@@ -44,22 +47,20 @@ class DeleteCommand extends Command<void> {
     final dryRun = argResults!.flag('dry-run');
 
     // Check if path exists
-    final type = FileSystemEntity.typeSync(targetPath);
+    // Never look through a symbolic link: only the link would be deleted, so
+    // the size of its target must not be reported as freed.
+    final type = FileSystemEntity.typeSync(targetPath, followLinks: false);
     if (type == FileSystemEntityType.notFound) {
       stderr.writeln('Error: Path does not exist: $targetPath');
       return;
     }
 
-    // Calculate size
-    int size;
-    String entityType;
-    if (type == FileSystemEntityType.directory) {
-      entityType = 'directory';
-      size = await _calculateDirSize(Directory(targetPath));
-    } else {
-      entityType = 'file';
-      size = File(targetPath).lengthSync();
-    }
+    final entityType = switch (type) {
+      FileSystemEntityType.directory => 'directory',
+      FileSystemEntityType.link => 'symbolic link',
+      _ => 'file',
+    };
+    final size = await _allocatedSize(targetPath, type);
 
     stdout.writeln('');
     stdout.writeln('  🗑️  Delete $entityType: $targetPath');
@@ -81,22 +82,29 @@ class DeleteCommand extends Command<void> {
     }
 
     try {
-      if (type == FileSystemEntityType.directory) {
-        Directory(targetPath).deleteSync(recursive: true);
-      } else {
-        File(targetPath).deleteSync();
+      switch (type) {
+        case FileSystemEntityType.directory:
+          Directory(targetPath).deleteSync(recursive: true);
+        case FileSystemEntityType.link:
+          Link(targetPath).deleteSync();
+        default:
+          File(targetPath).deleteSync();
       }
       stdout.writeln('  ✅ Deleted: $targetPath');
       stdout.writeln('  💾 Freed: ${SizeFormatter.format(size)}');
 
-      // Invalidate any cached scans that contain this path
-      final db = DiskDatabase.open();
+      final db = openCache();
       try {
-        final scan = db.findScanContaining(targetPath);
-        if (scan != null) {
-          stdout.writeln('');
-          stdout.writeln('  ℹ️  Cached scan data is now stale.');
-          stdout.writeln('  Run `disk_analyzer_cli scan ${scan.rootPath}` to refresh.');
+        final cachedPath = p.join(
+          resolveTargetPath(p.dirname(targetPath)),
+          p.basename(targetPath),
+        );
+        final scan = db.findScanContaining(cachedPath);
+        if (scan?.rootPath == cachedPath) {
+          db.deleteScan(scan!.id);
+        } else if (scan != null) {
+          db.removePath(scan.id, cachedPath);
+          stdout.writeln('  ℹ️  Updated the cached scan of ${scan.rootPath}.');
         }
       } finally {
         db.close();
@@ -106,17 +114,22 @@ class DeleteCommand extends Command<void> {
     }
   }
 
-  Future<int> _calculateDirSize(Directory dir) async {
-    var total = 0;
-    try {
-      await for (final entity in dir.list(recursive: true, followLinks: false)) {
-        if (entity is File) {
-          try {
-            total += entity.lengthSync();
-          } catch (_) {}
-        }
+  /// Bytes on disk, which is what deleting frees at most.
+  Future<int> _allocatedSize(String path, FileSystemEntityType type) async {
+    if (type == FileSystemEntityType.directory) {
+      final tree = await DiskScanner().scan(path);
+      tree.finish();
+      return tree.totalSize;
+    }
+    var size = 0;
+    final name = p.basename(path);
+    final lister = DirectoryLister();
+    lister.list(resolveTargetPath(p.dirname(path)), (entry) {
+      if (entry.kind == EntryKind.file && entry.name == name) {
+        size = entry.allocatedSize;
       }
-    } catch (_) {}
-    return total;
+    });
+    lister.dispose();
+    return size;
   }
 }

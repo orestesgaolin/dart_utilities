@@ -1,10 +1,10 @@
 import 'dart:io';
 
 import 'package:args/command_runner.dart';
-import 'package:path/path.dart' as p;
 
 import '../display/size_formatter.dart';
-import '../storage/database.dart';
+import 'open_cache.dart';
+import 'target_path.dart';
 
 /// Removes cached scan data.
 class CleanCommand extends Command<void> {
@@ -25,7 +25,7 @@ class CleanCommand extends Command<void> {
 
   @override
   Future<void> run() async {
-    final db = DiskDatabase.open();
+    final db = openCache();
     try {
       if (argResults!.flag('all')) {
         final scans = db.getAllScans();
@@ -78,7 +78,7 @@ class CleanCommand extends Command<void> {
       }
 
       // Remove scan for specific path
-      final targetPath = p.canonicalize(rest.first);
+      final targetPath = resolveTargetPath(rest.first);
       final scan = db.getLatestScan(targetPath);
       if (scan == null) {
         stderr.writeln('No cached scan found for: $targetPath');

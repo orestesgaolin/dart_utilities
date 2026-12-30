@@ -19,7 +19,8 @@ dart run benchmark/scan_benchmark.dart --iterations 1 --profiles smoke
 That command runs:
 
 - `scanner-only`: in-process `DiskScanner.scan`, without SQLite.
-- `app-sqlite`: in-process scanner plus `DiskDatabase.batchWriter`.
+- `app-sqlite`: in-process scanner plus `DiskDatabase.saveScan`. The report also
+  lists the size of the resulting cache file.
 - `cli-dart-run`: `dart run bin/disk_analyzer_cli.dart scan`, with a temporary `HOME`.
 - `ncdu-json-t<N>`: `ncdu --ignore-config -0 -x --threads N -o /dev/null`.
 - `ncdu-bin-t<N>`: `ncdu --ignore-config -0 -x --threads N -O /dev/null`.
@@ -34,12 +35,6 @@ benchmarks still run.
 dart run benchmark/scan_benchmark.dart \
   --profiles smoke,mixed \
   --iterations 5
-
-# Test SQLite transaction batch sizes.
-dart run benchmark/scan_benchmark.dart \
-  --profiles mixed \
-  --iterations 5 \
-  --batch-size 50000
 
 # Compare against ncdu single-thread and 8-thread scans.
 dart run benchmark/scan_benchmark.dart \
