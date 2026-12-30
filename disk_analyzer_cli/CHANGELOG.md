@@ -24,6 +24,7 @@
 - mark duplicates and folders without read permission.
 - save partial results on Ctrl+C.
 - add `scan --jobs`.
+- support nocterm 0.9.0.
 
 **Breaking Changes**
 
