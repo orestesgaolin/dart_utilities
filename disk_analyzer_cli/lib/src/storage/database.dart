@@ -5,8 +5,8 @@ import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 
+import '../paths.dart';
 import '../scanner/directory_lister.dart';
-import '../scanner/disk_scanner.dart' show isWithin;
 import '../scanner/scan_tree.dart';
 import '../scanner/volume_usage.dart';
 import 'file_list.dart';
@@ -27,7 +27,17 @@ class DiskDatabase {
   /// Size of a cache in an outdated format that [open] has just discarded.
   final int discardedBytes;
 
-  DiskDatabase._(this._db, this.dbPath, this.discardedBytes);
+  final PreparedStatement _selectOwner;
+  final PreparedStatement _insertOwner;
+
+  DiskDatabase._(this._db, this.dbPath, this.discardedBytes)
+    : _selectOwner = _db.prepare(
+        'SELECT dir_id FROM share_owners '
+        'WHERE scan_id = ? AND device = ? AND share_id = ?',
+      ),
+      _insertOwner = _db.prepare(
+        'INSERT OR REPLACE INTO share_owners VALUES (?, ?, ?, ?)',
+      );
 
   /// Opens or creates the cache, by default in the home directory.
   ///
@@ -230,19 +240,8 @@ class DiskDatabase {
       }
       final name = p.basename(tree.rootPath);
       final old = _child(scanId, parents.last.id, name);
-      final removedIds = old == null ? const <int>{} : _deleteTree(scanId, old);
-
-      final findOwner = _db.prepare(
-        'SELECT dir_id FROM share_owners '
-        'WHERE scan_id = ? AND device = ? AND share_id = ?',
-      );
-      tree.finish(
-        isOwnedElsewhere: (key) {
-          final rows = findOwner.select([scanId, key.device, key.id]);
-          return rows.isNotEmpty && !removedIds.contains(rows.first['dir_id']);
-        },
-      );
-      findOwner.close();
+      if (old != null) _deleteTrees(scanId, [old]);
+      tree.finish(isOwnedElsewhere: (key) => _ownerOf(scanId, key) != null);
 
       _insertTree(scanId, tree, parentId: parents.last.id, name: name);
       _addToAll(
@@ -268,7 +267,7 @@ class DiskDatabase {
     final root = getScan(scanId)!.rootPath;
     var parent = _root(scanId);
     var current = root;
-    for (final name in _namesBelow(root, path)) {
+    for (final name in namesBelow(root, path)) {
       if (parent == null || parent.isCollapsed) return current;
       current = p.join(current, name);
       parent = _child(scanId, parent.id, name);
@@ -305,23 +304,14 @@ class DiskDatabase {
     }
     insert.close();
 
-    final insertOwner = _db.prepare(
-      'INSERT OR REPLACE INTO share_owners VALUES (?, ?, ?, ?)',
-    );
     final owners = tree.shareOwners.entries.toList()
       ..sort((a, b) {
         final byDevice = a.key.device.compareTo(b.key.device);
         return byDevice != 0 ? byDevice : a.key.id.compareTo(b.key.id);
       });
     for (final owner in owners) {
-      insertOwner.execute([
-        scanId,
-        owner.key.device,
-        owner.key.id,
-        firstId + owner.value,
-      ]);
+      _setOwner(scanId, owner.key, firstId + owner.value);
     }
-    insertOwner.close();
 
     _db.execute('UPDATE scans SET next_dir_id = ? WHERE id = ?', [
       firstId + tree.length,
@@ -368,7 +358,7 @@ class DiskDatabase {
       for (final file in FileListBuilder.unpack(_filesOf(scanId, parent)))
         if (file.size >= minSize)
           FileEntry(
-            path: _join(parentPath, file.name),
+            path: joinPath(parentPath, file.name),
             isDirectory: false,
             size: file.size,
             depth: depth,
@@ -406,11 +396,13 @@ class DiskDatabase {
   ) {
     final files = <({String name, int size, int device, int shareId})>[];
     final folders = <String>{};
+    final links = <String>{};
     var overhead = 0;
     final isReadable = lister.list(path, (entry) {
       if (entry.kind == EntryKind.self || entry.kind == EntryKind.link) {
         overhead += entry.allocatedSize;
       }
+      if (entry.kind == EntryKind.link) links.add(entry.name);
       if (entry.kind == EntryKind.directory && !entry.isMountPoint) {
         folders.add(entry.name);
       } else if (entry.kind == EntryKind.file) {
@@ -427,7 +419,7 @@ class DiskDatabase {
     List<FileEntry> toEntries() => [
       for (final file in files)
         FileEntry(
-          path: _join(path, file.name),
+          path: joinPath(path, file.name),
           isDirectory: false,
           size: file.size,
           depth: 0,
@@ -451,12 +443,14 @@ class DiskDatabase {
     };
     final deletedFolders = [
       for (final folder in storedFolders.values)
-        if (!folders.contains(folder.name)) folder,
+        if (!folders.contains(folder.name) &&
+            !(folder.isFollowedLink && links.contains(folder.name)))
+          folder,
     ];
     final unknownFolders = folders.difference(storedFolders.keys.toSet());
 
     final storedFiles = FileListBuilder.unpack(_filesOf(scanId, dir));
-    final current = _settle(scanId, dir.id, files);
+    final (:current, :owned, :hasNewOwned) = _settle(scanId, dir.id, files);
 
     // What the folder itself and its symbolic links take on some systems.
     var storedOverhead = dir.size;
@@ -468,6 +462,7 @@ class DiskDatabase {
     }
     if (deletedFolders.isEmpty &&
         overhead == storedOverhead &&
+        !hasNewOwned &&
         _sameFiles(storedFiles, current)) {
       return DirectoryChanges(unknownFolders: unknownFolders);
     }
@@ -499,8 +494,15 @@ class DiskDatabase {
         for (final file in storedFiles) {
           size -= file.size;
         }
+        _deleteTrees(scanId, deletedFolders);
+        _db.execute(
+          'DELETE FROM share_owners WHERE scan_id = ? AND dir_id = ?',
+          [scanId, dir.id],
+        );
+        for (final key in owned) {
+          _setOwner(scanId, key, dir.id);
+        }
         for (final folder in deletedFolders) {
-          _deleteTree(scanId, folder);
           size -= folder.size;
           fileCount -= folder.fileCount;
           dirCount -= folder.dirCount + 1;
@@ -519,36 +521,40 @@ class DiskDatabase {
     return DirectoryChanges(unknownFolders: unknownFolders);
   }
 
-  /// Decides which of the [files] in directory [dirId] add to its size.
-  List<PackedFile> _settle(
+  /// Decides which of the [files] in directory [dirId] add to its size, and
+  /// which shared data that directory is charged for.
+  ({List<PackedFile> current, Set<ShareKey> owned, bool hasNewOwned}) _settle(
     int scanId,
     int dirId,
     List<({String name, int size, int device, int shareId})> files,
   ) {
-    final seen = <ShareKey>{};
-    return [
-      for (final file in files)
-        () {
-          var isDuplicate = false;
-          if (file.shareId != 0) {
-            final owner = _db.select(
-              'SELECT dir_id FROM share_owners '
-              'WHERE scan_id = ? AND device = ? AND share_id = ?',
-              [scanId, file.device, file.shareId],
-            );
-            final key = (device: file.device, id: file.shareId);
-            isDuplicate =
-                owner.isNotEmpty && owner.first['dir_id'] != dirId ||
-                !seen.add(key);
-          }
-          return (
-            name: file.name,
-            size: isDuplicate ? 0 : file.size,
-            isDuplicate: isDuplicate,
-          );
-        }(),
-    ];
+    final current = <PackedFile>[];
+    final owned = <ShareKey>{};
+    var hasNewOwned = false;
+    for (final file in files) {
+      var isDuplicate = false;
+      if (file.shareId != 0) {
+        final key = (device: file.device, id: file.shareId);
+        final owner = _ownerOf(scanId, key);
+        isDuplicate = owner != null && owner != dirId || !owned.add(key);
+        hasNewOwned |= owner == null;
+      }
+      current.add((
+        name: file.name,
+        size: isDuplicate ? 0 : file.size,
+        isDuplicate: isDuplicate,
+      ));
+    }
+    return (current: current, owned: owned, hasNewOwned: hasNewOwned);
   }
+
+  /// The directory that is charged for data that may have several names.
+  int? _ownerOf(int scanId, ShareKey key) =>
+      _selectOwner.select([scanId, key.device, key.id]).firstOrNull?['dir_id']
+          as int?;
+
+  void _setOwner(int scanId, ShareKey key, int dirId) =>
+      _insertOwner.execute([scanId, key.device, key.id, dirId]);
 
   static bool _sameFiles(List<PackedFile> a, List<PackedFile> b) {
     if (a.length != b.length) return false;
@@ -586,7 +592,11 @@ class DiskDatabase {
     _db.execute('VACUUM');
   }
 
-  void close() => _db.close();
+  void close() {
+    _selectOwner.close();
+    _insertOwner.close();
+    _db.close();
+  }
 
   void _deleteScanRows(int scanId) {
     // Deleting without a condition drops whole pages instead of rows.
@@ -599,35 +609,37 @@ class DiskDatabase {
       ..execute('DELETE FROM scans WHERE id = ?', [scanId]);
   }
 
-  /// Deletes a directory with everything below it and returns the removed ids.
-  Set<int> _deleteTree(int scanId, _DirRow dir) {
-    final ids = {
-      for (final row in _db.select(
-        '''
-        WITH RECURSIVE tree(id) AS (
-          SELECT ?2
-          UNION ALL
-          SELECT d.id FROM tree JOIN dirs d
-            ON d.scan_id = ?1 AND d.parent_id = tree.id
-        )
-        SELECT id FROM tree
-        ''',
-        [scanId, dir.id],
-      ))
-        row['id'] as int,
-    };
-    final deleteChildren = _db.prepare(
-      'DELETE FROM dirs WHERE scan_id = ? AND parent_id = ?',
-    );
-    for (final id in ids) {
-      deleteChildren.execute([scanId, id]);
-    }
-    deleteChildren.close();
-    _db.execute(
-      'DELETE FROM dirs WHERE scan_id = ? AND parent_id = ? AND id = ?',
-      [scanId, dir.parentId, dir.id],
-    );
-    return ids;
+  /// Deletes sibling directories with everything below them, and with their
+  /// claims on shared data.
+  void _deleteTrees(int scanId, List<_DirRow> dirs) {
+    if (dirs.isEmpty) return;
+    // Without CROSS, SQLite reads all folders of the scan for every folder it
+    // deletes.
+    const tree = '''
+      WITH RECURSIVE tree(id) AS (
+        SELECT value FROM json_each(?2)
+        UNION ALL
+        SELECT d.id FROM tree CROSS JOIN dirs d
+          ON d.scan_id = ?1 AND d.parent_id = tree.id
+      )
+    ''';
+    final ids = jsonEncode([for (final dir in dirs) dir.id]);
+    _db
+      ..execute(
+        '$tree DELETE FROM share_owners '
+        'WHERE scan_id = ?1 AND dir_id IN (SELECT id FROM tree)',
+        [scanId, ids],
+      )
+      ..execute(
+        '$tree DELETE FROM dirs '
+        'WHERE scan_id = ?1 AND parent_id IN (SELECT id FROM tree)',
+        [scanId, ids],
+      )
+      ..execute(
+        'DELETE FROM dirs WHERE scan_id = ? AND parent_id = ? '
+        'AND id IN (SELECT value FROM json_each(?))',
+        [scanId, dirs.first.parentId, ids],
+      );
   }
 
   // Rows
@@ -640,7 +652,7 @@ class DiskDatabase {
     final root = _root(scanId);
     if (root == null || !isWithin(root.name, path)) return null;
     final chain = [root];
-    for (final name in _namesBelow(root.name, path)) {
+    for (final name in namesBelow(root.name, path)) {
       final child = _child(scanId, chain.last.id, name);
       if (child == null) return null;
       chain.add(child);
@@ -690,12 +702,6 @@ class DiskDatabase {
     }
   }
 
-  static Iterable<String> _namesBelow(String root, String path) =>
-      path == root ? const [] : p.split(p.relative(path, from: root));
-
-  static String _join(String parent, String name) =>
-      parent == '/' ? '/$name' : '$parent/$name';
-
   T _transaction<T>(T Function() body) {
     _db.execute('BEGIN IMMEDIATE');
     try {
@@ -742,9 +748,10 @@ class _DirRow {
       flags = row['flags'] as int;
 
   bool get isCollapsed => flags & ScanTree.flagCollapsed != 0;
+  bool get isFollowedLink => flags & ScanTree.flagFollowedLink != 0;
 
   FileEntry toEntry(String? parentPath, int depth, {String? path}) => FileEntry(
-    path: path ?? DiskDatabase._join(parentPath!, name),
+    path: path ?? joinPath(parentPath!, name),
     isDirectory: true,
     size: size,
     depth: depth,

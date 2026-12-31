@@ -6,6 +6,7 @@ import 'dart:math' as math;
 
 import 'package:ffi/ffi.dart';
 
+import '../paths.dart';
 import 'scan_tree.dart';
 import 'walk_worker.dart';
 
@@ -326,12 +327,11 @@ class _Coordinator {
       return;
     }
     _followedTargets.add(target);
-    final row = tree.addDirectory(parent: parent, name: name);
+    final row = tree.addDirectory(
+      parent: parent,
+      name: name,
+      flags: ScanTree.flagFollowedLink,
+    );
     _queue.add(WalkTask(row, target, 1));
   }
 }
-
-/// Whether [path] is [directory] itself or something below it.
-bool isWithin(String directory, String path) =>
-    path == directory ||
-    path.startsWith(directory.endsWith('/') ? directory : '$directory/');

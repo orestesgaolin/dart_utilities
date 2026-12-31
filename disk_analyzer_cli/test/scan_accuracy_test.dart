@@ -146,14 +146,15 @@ void main() {
     addTearDown(open.closeSync);
     File(disk.path('mounted/deleted.bin')).deleteSync();
 
-    final volume = await disk.scan(relative: 'mounted');
-    expect(volume.scan.volumeUsed, greaterThan(7 << 20));
-    expect(volume.scan.hiddenSize, greaterThan(5 << 20));
-
     // Seen from outside, a mounted volume does not add to the folder.
     final outside = await disk.scan();
     expect(outside.scan.totalSize, 1 << 20);
     expect(outside.scan.hiddenSize, isNull);
+
+    final volume = await disk.scan(relative: 'mounted');
+    expect(volume.isMerged, isFalse);
+    expect(volume.scan.volumeUsed, greaterThan(7 << 20));
+    expect(volume.scan.hiddenSize, greaterThan(5 << 20));
   }, testOn: 'mac-os');
 
   test('folders that show the whole disk again are left out', () {

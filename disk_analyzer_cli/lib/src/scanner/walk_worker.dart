@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import '../paths.dart';
 import '../storage/file_list.dart';
 import 'directory_lister.dart';
 import 'scan_tree.dart';
@@ -289,7 +290,7 @@ class _Walker {
           final name = entry.name;
           _batch.links.add((
             parent: _task.id,
-            path: _join(_task.path, name),
+            path: joinPath(_task.path, name),
             name: name,
           ));
         }
@@ -301,7 +302,7 @@ class _Walker {
   void _onDirectory(RawEntry entry) {
     final task = _task;
     final name = entry.name;
-    final path = _join(task.path, name);
+    final path = joinPath(task.path, name);
 
     if (task.isCollapsed) {
       _dirCount++;
@@ -323,7 +324,4 @@ class _Walker {
     if (entry.isCloudOnly) return;
     _stack.add(WalkTask(id, path, depth, isCollapsed: isCollapsed));
   }
-
-  static String _join(String parent, String name) =>
-      parent == '/' ? '/$name' : '$parent/$name';
 }

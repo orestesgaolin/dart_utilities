@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
+import '../paths.dart';
 import 'directory_lister.dart';
 
 /// Lists directories with `readdir(3)` and `statx(2)`.
@@ -117,7 +118,7 @@ class LinuxDirectoryLister implements DirectoryLister {
         ..kind = EntryKind.directory
         ..allocatedSize = 0
         ..isMountPoint = _mountPoints.contains(
-          parent == '/' ? '/${_entry.name}' : '$parent/${_entry.name}',
+          joinPath(parent, _entry.name),
         );
     } else if (type == _typeRegular) {
       _entry.kind = EntryKind.file;

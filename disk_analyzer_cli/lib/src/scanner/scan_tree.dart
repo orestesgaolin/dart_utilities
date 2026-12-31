@@ -43,6 +43,9 @@ class ScanTree {
   /// Deleted between being listed by its parent and being opened.
   static const flagVanished = 4;
 
+  /// Reached through a symbolic link that was followed.
+  static const flagFollowedLink = 8;
+
   final String rootPath;
 
   final names = <String>[];
@@ -54,7 +57,7 @@ class ScanTree {
   final _flags = IntColumn();
   final _shared = <SharedFiles>[];
 
-  /// Owners of data that has more than one name, keyed by that data.
+  /// The directory that is charged for data that may have several names.
   final shareOwners = <ShareKey, int>{};
 
   /// Files that were found but not counted again, and what they would have
@@ -126,20 +129,17 @@ class ScanTree {
 
   void _settleShared(bool Function(ShareKey key) isOwnedElsewhere) {
     _shared.sort((a, b) => a.path.compareTo(b.path));
-    final firstOwner = <ShareKey, int>{};
     final builder = FileListBuilder();
     for (final shared in _shared) {
       if (_flags[shared.dir] & flagVanished != 0) continue;
       final duplicates = <int>{};
       for (var i = 0; i < shared.length; i++) {
         final key = shared.keyAt(i);
-        final owner = firstOwner[key];
-        if (owner == null && !isOwnedElsewhere(key)) {
-          firstOwner[key] = shared.dir;
+        if (!shareOwners.containsKey(key) && !isOwnedElsewhere(key)) {
+          shareOwners[key] = shared.dir;
           _sizes[shared.dir] += shared.sizeAt(i);
           continue;
         }
-        if (owner != null) shareOwners[key] = owner;
         duplicates.add(shared.positions[i]);
         duplicateFiles++;
         duplicateBytes += shared.sizeAt(i);

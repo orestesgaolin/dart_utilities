@@ -62,17 +62,6 @@ class VolumeUsage {
     );
   }
 
-  /// The mount point that [path] is on.
-  static Future<String> mountPointOf(String path) async {
-    var best = '/';
-    for (final mount in await _Mount.readAll()) {
-      final isBelow =
-          path == mount.path || path.startsWith('${mount.path}/');
-      if (isBelow && mount.path.length > best.length) best = mount.path;
-    }
-    return best;
-  }
-
   static Future<int> _countSnapshots(String path) async {
     try {
       final result = await Process.run('tmutil', ['listlocalsnapshots', path]);

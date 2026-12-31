@@ -62,9 +62,73 @@ void main() {
     expect(disk.stored.totalSize, 1 << 20);
     expect(disk.entry('b/link.bin').isDuplicate, isTrue);
 
-    // The folder that is charged for the data can be scanned again as well.
-    await disk.scan(relative: 'a');
-    expect(disk.stored.totalSize, 1 << 20);
+    // The folder that is charged for the data stays charged, no matter how
+    // often it is scanned.
+    for (var i = 0; i < 3; i++) {
+      await disk.scan(relative: 'a');
+      expect(disk.stored.totalSize, 1 << 20);
+    }
+  });
+
+  test('shared data is charged to another name when one is deleted', () async {
+    disk
+      ..write('a/data.bin', 1 << 20)
+      ..write('b/other.bin', 10)
+      ..write('c/other.bin', 10)
+      ..run('ln', ['a/data.bin', 'b/link.bin'])
+      ..run('ln', ['a/data.bin', 'c/link.bin']);
+    await disk.scan();
+
+    Directory(disk.path('a')).deleteSync(recursive: true);
+    refresh('');
+    refresh('b');
+    refresh('c');
+    expect(disk.entry('b/link.bin').size, 1 << 20);
+    expect(disk.entry('c/link.bin').isDuplicate, isTrue);
+    expect(disk.stored.totalSize, disk.du(''));
+
+    disk.run('ln', ['c/link.bin', 'c/again.bin']);
+    File(disk.path('b/link.bin')).deleteSync();
+    refresh('b');
+    await disk.scan(relative: 'c');
+    expect(disk.stored.totalSize, disk.du(''));
+  });
+
+  test('a link created after the scan is counted once', () async {
+    disk
+      ..write('a/data.bin', 1 << 20)
+      ..write('b/other.bin', 10);
+    await disk.scan();
+
+    disk.run('ln', ['a/data.bin', 'b/link.bin']);
+    refresh('b');
+    refresh('a');
+    expect(disk.stored.totalSize, disk.du(''));
+  });
+
+  test('opening a folder keeps the links that a scan followed', () async {
+    disk
+      ..write('../outside/data.bin', 1 << 20)
+      ..run('ln', ['-s', '../outside', 'linked']);
+    await disk.scan(followLinks: true);
+    final before = disk.stored;
+
+    refresh('');
+    expect(disk.stored.totalSize, before.totalSize);
+
+    // What is behind the link does not belong below the root of the scan.
+    final again = await scanIntoCache(
+      disk.db,
+      disk.path('linked'),
+      DiskScanner(),
+      scanId: before.id,
+    );
+    expect(again.isMerged, isFalse);
+    expect(disk.db.getScan(before.id)!.totalSize, before.totalSize);
+
+    Link(disk.path('linked')).deleteSync();
+    refresh('');
+    expect(disk.db.getScan(before.id)!.dirCount, 0);
   });
 
   test('a folder below a collapsed one brings in the collapsed one', () async {

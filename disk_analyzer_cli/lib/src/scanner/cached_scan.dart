@@ -1,7 +1,9 @@
 import 'dart:io';
 
+import '../paths.dart';
 import '../storage/database.dart';
 import '../storage/models.dart';
+import 'directory_lister.dart';
 import 'disk_scanner.dart';
 import 'scan_tree.dart';
 import 'volume_usage.dart';
@@ -51,8 +53,9 @@ Future<CachedScan> scanIntoCache(
   final isMerging =
       parent != null &&
       parent.rootPath != target &&
-      await VolumeUsage.mountPointOf(parent.rootPath) ==
-          await VolumeUsage.mountPointOf(target);
+      // A followed link leads out of the scan.
+      isWithin(parent.rootPath, target) &&
+      !_crossesMountPoint(parent.rootPath, target);
 
   if (!isMerging) {
     final tree = await scanner.scan(target, onProgress: onProgress);
@@ -78,4 +81,24 @@ Future<CachedScan> scanIntoCache(
     scannedPath: scannedPath,
     tree: tree,
   );
+}
+
+/// Whether a scan of [root] leaves out [path], because another file system is
+/// mounted there or on the way to it.
+bool _crossesMountPoint(String root, String path) {
+  final lister = DirectoryLister();
+  try {
+    var parent = root;
+    for (final name in namesBelow(root, path)) {
+      var isMountPoint = false;
+      lister.list(parent, (entry) {
+        if (entry.isMountPoint && entry.name == name) isMountPoint = true;
+      });
+      if (isMountPoint) return true;
+      parent = joinPath(parent, name);
+    }
+    return false;
+  } finally {
+    lister.dispose();
+  }
 }
