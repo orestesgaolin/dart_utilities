@@ -12,23 +12,21 @@ void main() {
   setUp(() => disk = DiskFixture());
   tearDown(() => disk.dispose());
 
-  Future<Process> start(List<String> arguments) => Process.start(
-    Platform.resolvedExecutable,
-    ['run', 'bin/disk_analyzer_cli.dart', ...arguments],
-    environment: {
-      'HOME': p.dirname(disk.root),
-      'PUB_CACHE':
-          Platform.environment['PUB_CACHE'] ??
-          p.join(Platform.environment['HOME']!, '.pub-cache'),
-    },
-  );
-
   Future<String> cli(List<String> arguments) async {
-    final process = await start(arguments);
-    final output = await process.stdout.transform(utf8.decoder).join();
-    final errors = await process.stderr.transform(utf8.decoder).join();
-    expect(await process.exitCode, 0, reason: '$output$errors');
-    return output;
+    final result = await Process.run(
+      Platform.resolvedExecutable,
+      ['run', 'bin/disk_analyzer_cli.dart', ...arguments],
+      environment: {
+        'HOME': p.dirname(disk.root),
+        'PUB_CACHE':
+            Platform.environment['PUB_CACHE'] ??
+            p.join(Platform.environment['HOME']!, '.pub-cache'),
+      },
+      stdoutEncoding: utf8,
+      stderrEncoding: utf8,
+    );
+    expect(result.exitCode, 0, reason: '${result.stdout}${result.stderr}');
+    return result.stdout as String;
   }
 
   test('scan, show and delete agree on what is there', () async {
@@ -36,8 +34,8 @@ void main() {
       ..write('keep/data.bin', 1 << 20)
       ..write('drop/data.bin', 3 << 20)
       ..write('precious.bin', 2 << 20)
-      ..run('ln', ['-s', 'precious.bin', 'link'])
-      ..run('ln', ['-s', disk.root, '../alias']);
+      ..symlink('precious.bin', 'link')
+      ..symlink(disk.root, '../alias');
 
     expect(await cli(['scan', disk.root]), contains('Total size:  6.0 MB'));
     // The same folder is found through a symbolic link as well.

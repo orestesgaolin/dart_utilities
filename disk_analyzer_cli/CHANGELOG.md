@@ -5,6 +5,7 @@
 - scan 4 to 6 times faster: folders are read in parallel, and on macOS with bulk system calls (`getattrlistbulk`). A whole disk with 7 million entries went from 160 to 27 seconds.
 - shrink the cache to about a thirtieth, from 3.5 GB to 112 MB for the same disk: one row per folder with a packed list of its files, instead of several copies of the full path per file.
 - remove older scans that a new scan covers.
+- scan several folders in the TUI without a pause of two seconds after each.
 - scans need more memory than before: about 850 MB instead of 125 MB for the same disk.
 
 **Bug Fixes**
@@ -30,6 +31,7 @@
 
 - caches of earlier versions are removed and their disk space is freed. Scan again to rebuild them.
 - remove `scan --batch-size`.
+- the library no longer exports the scan worker, `ScanRecord.status` is now `isPartial`, and members that nothing used are removed.
 - `DiskScanner.scan` returns a `ScanTree` instead of streaming entries, and `DiskDatabase` stores it with `saveScan` and `replaceSubtree`.
 
 ## 1.1.2

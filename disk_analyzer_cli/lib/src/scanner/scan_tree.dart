@@ -7,7 +7,7 @@ typedef ShareKey = ({int device, int id});
 
 /// The files of one directory whose data is shared with other files.
 class SharedFiles {
-  final int dir;
+  int dir;
   final String path;
 
   /// The complete, unpacked file list of the directory. Null for folders
@@ -71,6 +71,8 @@ class ScanTree {
   /// True when the scan was stopped before it saw everything.
   bool isPartial = false;
 
+  bool _isFinished = false;
+
   ScanTree(this.rootPath) {
     addDirectory(parent: -1, name: rootPath);
   }
@@ -97,7 +99,12 @@ class ScanTree {
     return names.length - 1;
   }
 
-  void addUsage(int dir, {int size = 0, int files = 0, int dirs = 0}) {
+  void addUsage(
+    int dir, {
+    required int size,
+    required int files,
+    required int dirs,
+  }) {
     _sizes[dir] += size;
     _fileCounts[dir] += files;
     _dirCounts[dir] += dirs;
@@ -114,6 +121,8 @@ class ScanTree {
   /// [isOwnedElsewhere] reports data that is already charged to a directory
   /// outside of this tree.
   void finish({bool Function(ShareKey key)? isOwnedElsewhere}) {
+    if (_isFinished) throw StateError('The sizes are rolled up already');
+    _isFinished = true;
     for (var dir = 1; dir < length; dir++) {
       _flags[dir] |= _flags[_parents[dir]] & flagVanished;
     }

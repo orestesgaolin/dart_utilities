@@ -9,6 +9,7 @@ import '../display/size_formatter.dart';
 import '../scanner/cached_scan.dart';
 import '../scanner/disk_scanner.dart';
 import 'open_cache.dart';
+import 'target_path.dart';
 
 /// Scans a directory and caches the results in SQLite.
 class ScanCommand extends Command<void> {
@@ -56,9 +57,7 @@ class ScanCommand extends Command<void> {
 
   @override
   Future<void> run() async {
-    final rest = argResults!.rest;
-    final targetPath = rest.isEmpty ? Directory.current.path : rest.first;
-    final absPath = p.canonicalize(targetPath);
+    final absPath = targetPathOf(argResults!);
 
     if (!Directory(absPath).existsSync()) {
       stderr.writeln('Error: Directory does not exist: $absPath');
@@ -86,7 +85,6 @@ class ScanCommand extends Command<void> {
       maxDepth: maxDepth,
       timeout: timeout,
       workers: jobs,
-      // CLI override or fall back to config file
       collapsedDirs: ignoreDirsArg.isNotEmpty
           ? ignoreDirsArg
           : AnalyzerConfig.load().collapsedDirs,
@@ -115,7 +113,7 @@ class ScanCommand extends Command<void> {
           stdout.writeln(
             '  📎 Merging into parent scan #${parent.id} (${parent.rootPath})',
           );
-          if (p.basename(scannedPath) != p.basename(absPath)) {
+          if (scannedPath != absPath) {
             stdout.writeln(
               '  📎 The parent scan has no details of $scannedPath yet, '
               'so all of it is scanned',

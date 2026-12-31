@@ -3,12 +3,14 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import 'paths.dart';
+
 /// Configuration for the disk analyzer.
 ///
 /// Persisted to `~/.disk_cleaner/config.json`.
 class AnalyzerConfig {
   /// Directory names that should not be recursed into during scanning.
-  /// Only the folder entry with its total size (via du) is stored.
+  /// Only their total size is stored.
   List<String> collapsedDirs;
 
   AnalyzerConfig({
@@ -20,12 +22,7 @@ class AnalyzerConfig {
     '.git',
   ];
 
-  static String get _configPath {
-    final home = Platform.environment['HOME'] ??
-        Platform.environment['USERPROFILE'] ??
-        '.';
-    return p.join(home, '.disk_cleaner', 'config.json');
-  }
+  static String get _configPath => p.join(dataDirectory, 'config.json');
 
   /// Load config from disk, or return defaults if not found.
   factory AnalyzerConfig.load() {
@@ -53,10 +50,5 @@ class AnalyzerConfig {
         'collapsed_dirs': collapsedDirs,
       }),
     );
-  }
-
-  /// Whether a directory name should be collapsed (not recursed into).
-  bool shouldCollapse(String dirName) {
-    return collapsedDirs.contains(dirName);
   }
 }

@@ -52,7 +52,7 @@ disk_analyzer_cli scan / --jobs 2
 | | |
 | --- | --- |
 | Hidden files | Always included. |
-| Hard links, APFS clones | Counted once, for the first path in alphabetical order. Other names show up as duplicates with a size of 0. |
+| Hard links, APFS clones | Counted once, for the first path in alphabetical order. Other names show up as duplicates with a size of 0. When the counted one is deleted, open or scan the folder of another name to count that instead. |
 | Symbolic links | Not followed. With `--follow-links`, links to folders outside of the scanned one are. |
 | Sparse and compressed files | Counted with the space they take, not with their length. |
 | Files that are only in the cloud | Take no space and are not downloaded. |
@@ -159,7 +159,7 @@ lib/
 └── disk_analyzer_cli.dart  # Barrel export
 ```
 
-- **Scanner**: Several isolates read folders in parallel, with `getattrlistbulk()` on macOS and `readdir()`/`statx()` on Linux. The result is kept in memory until the scan is done, so a disk with 7 million entries needs about 850 MB of memory.
+- **Scanner**: Several isolates read folders in parallel, with `getattrlistbulk()` on macOS and `readdir()`/`statx()` on Linux. A disk with 7 million entries needs about 850 MB of memory while it is scanned.
 - **Storage**: SQLite with one row per folder. The names and sizes of its files are packed into a single compressed value.
 - **TUI**: Built with [nocterm](https://pub.dev/packages/nocterm), Flutter-like stateful components. Scans run in a background isolate with its own database connection.
 

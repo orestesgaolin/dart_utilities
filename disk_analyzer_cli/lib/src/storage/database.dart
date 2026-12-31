@@ -19,7 +19,7 @@ import 'models.dart';
 /// parent, so listing a folder is a single range read and no index is needed.
 /// Paths are never stored: they follow from walking down from the scan root.
 class DiskDatabase {
-  static const _schemaVersion = 2;
+  static const _schemaVersion = 3;
 
   final Database _db;
   final String dbPath;
@@ -29,6 +29,8 @@ class DiskDatabase {
 
   final PreparedStatement _selectOwner;
   final PreparedStatement _insertOwner;
+  final _lister = DirectoryLister();
+  bool _isClosed = false;
 
   DiskDatabase._(this._db, this.dbPath, this.discardedBytes)
     : _selectOwner = _db.prepare(
@@ -46,7 +48,7 @@ class DiskDatabase {
     String? path,
     Duration busyTimeout = const Duration(seconds: 5),
   ]) {
-    final dbPath = path ?? _defaultDbPath();
+    final dbPath = path ?? p.join(dataDirectory, 'cache.db');
     Directory(p.dirname(dbPath)).createSync(recursive: true);
 
     var db = sqlite3.open(dbPath);
@@ -56,8 +58,7 @@ class DiskDatabase {
         version < _schemaVersion &&
         db.select('SELECT 1 FROM sqlite_master LIMIT 1').isNotEmpty;
     if (isOutdated) {
-      // Older versions stored full paths several times per file. Converting
-      // gigabytes of that takes longer than scanning again.
+      // Converting an old cache takes longer than scanning again.
       db.close();
       for (final suffix in ['', '-wal', '-shm']) {
         final file = File('$dbPath$suffix');
@@ -76,14 +77,6 @@ class DiskDatabase {
     return DiskDatabase._(db, dbPath, discardedBytes);
   }
 
-  static String _defaultDbPath() {
-    final home =
-        Platform.environment['HOME'] ??
-        Platform.environment['USERPROFILE'] ??
-        '.';
-    return p.join(home, '.disk_cleaner', 'cache.db');
-  }
-
   static void _createSchema(Database db) {
     db.execute('''
       BEGIN IMMEDIATE;
@@ -91,14 +84,14 @@ class DiskDatabase {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         root_path TEXT NOT NULL,
         scanned_at TEXT NOT NULL,
-        status TEXT NOT NULL,
+        is_partial INTEGER NOT NULL,
         next_dir_id INTEGER NOT NULL,
         duplicate_files INTEGER NOT NULL,
         duplicate_bytes INTEGER NOT NULL,
         unreadable_dirs INTEGER NOT NULL,
         volume_used INTEGER,
         other_volumes TEXT,
-        snapshots INTEGER NOT NULL DEFAULT 0
+        snapshots INTEGER
       );
       -- The root directory of a scan has parent 0. Sizes and counts include
       -- everything below a directory.
@@ -162,17 +155,21 @@ class DiskDatabase {
     id: row['id'] as int,
     rootPath: row['root_path'] as String,
     scannedAt: DateTime.parse(row['scanned_at'] as String),
-    status: row['status'] as String,
+    isPartial: row['is_partial'] != 0,
     totalSize: row['size'] as int,
     fileCount: row['file_count'] as int,
     dirCount: row['dir_count'] as int,
     duplicateFiles: row['duplicate_files'] as int,
     duplicateBytes: row['duplicate_bytes'] as int,
     unreadableDirs: row['unreadable_dirs'] as int,
-    volumeUsed: row['volume_used'] as int?,
-    otherVolumes: (jsonDecode(row['other_volumes'] as String? ?? '{}') as Map)
-        .cast<String, int>(),
-    snapshots: row['snapshots'] as int,
+    volume: row['volume_used'] == null
+        ? null
+        : VolumeUsage(
+            used: row['volume_used'] as int,
+            otherVolumes: (jsonDecode(row['other_volumes'] as String) as Map)
+                .cast(),
+            snapshots: row['snapshots'] as int,
+          ),
   );
 
   /// Stores a complete scan and removes earlier scans that it supersedes:
@@ -183,28 +180,24 @@ class DiskDatabase {
   int saveScan(ScanTree tree, {VolumeUsage? volume}) {
     tree.finish();
     return _transaction(() {
-      final replaced = _db.select('SELECT id FROM scans WHERE root_path = ?', [
-        tree.rootPath,
-      ]);
-      for (final row in replaced) {
-        _deleteScanRows(row['id'] as int);
-      }
+      final replaced = getLatestScan(tree.rootPath);
+      if (replaced != null) _deleteScanRows(replaced.id);
       _db.execute(
-        'INSERT INTO scans (root_path, scanned_at, status, next_dir_id, '
+        'INSERT INTO scans (root_path, scanned_at, is_partial, next_dir_id, '
         'duplicate_files, duplicate_bytes, unreadable_dirs) '
         'VALUES (?, ?, ?, 1, ?, ?, ?)',
         [
           tree.rootPath,
           DateTime.now().toIso8601String(),
-          tree.isPartial ? 'interrupted' : 'complete',
+          tree.isPartial ? 1 : 0,
           tree.duplicateFiles,
           tree.duplicateBytes,
           tree.unreadableDirs,
         ],
       );
       final scanId = _db.lastInsertRowId;
-      _insertTree(scanId, tree, parentId: 0);
-      if (volume != null) updateVolumeUsage(scanId, volume);
+      _insertTree(scanId, tree, parentId: 0, name: tree.rootPath);
+      _setVolume(scanId, volume);
       if (!tree.isPartial) {
         for (final scan in getAllScans()) {
           if (scan.id == scanId) continue;
@@ -216,23 +209,26 @@ class DiskDatabase {
     });
   }
 
-  void updateVolumeUsage(int scanId, VolumeUsage volume) => _db.execute(
-    'UPDATE scans SET volume_used = ?, other_volumes = ?, snapshots = ? '
-    'WHERE id = ?',
-    [
-      volume.used,
-      jsonEncode(volume.otherVolumes),
-      volume.snapshots,
-      scanId,
-    ],
-  );
+  void _setVolume(int scanId, VolumeUsage? volume) {
+    if (volume == null) return;
+    _db.execute(
+      'UPDATE scans SET volume_used = ?, other_volumes = ?, snapshots = ? '
+      'WHERE id = ?',
+      [
+        volume.used,
+        jsonEncode(volume.otherVolumes),
+        volume.snapshots,
+        scanId,
+      ],
+    );
+  }
 
   /// Replaces the directory [tree] was scanned from within an existing scan,
   /// and updates the sizes of all directories above it.
   ///
   /// The parent of the directory has to be part of the scan. Use
   /// [attachPointFor] to find out what can be replaced.
-  void replaceSubtree(int scanId, ScanTree tree) {
+  void replaceSubtree(int scanId, ScanTree tree, {VolumeUsage? volume}) {
     _transaction(() {
       final parents = _resolve(scanId, p.dirname(tree.rootPath));
       if (parents == null) {
@@ -252,10 +248,11 @@ class DiskDatabase {
         dirs: tree.dirCount - (old?.dirCount ?? 0) + (old == null ? 1 : 0),
       );
       _db.execute(
-        "UPDATE scans SET scanned_at = ?, status = iif(?, 'interrupted', "
-        'status) WHERE id = ?',
+        'UPDATE scans SET scanned_at = ?, is_partial = is_partial OR ? '
+        'WHERE id = ?',
         [DateTime.now().toIso8601String(), tree.isPartial ? 1 : 0, scanId],
       );
+      _setVolume(scanId, volume);
     });
   }
 
@@ -279,7 +276,7 @@ class DiskDatabase {
     int scanId,
     ScanTree tree, {
     required int parentId,
-    String? name,
+    required String name,
   }) {
     final firstId =
         _db.select('SELECT next_dir_id FROM scans WHERE id = ?', [scanId])
@@ -294,7 +291,7 @@ class DiskDatabase {
         scanId,
         dir == 0 ? parentId : firstId + tree.parentOf(dir),
         firstId + dir,
-        dir == 0 ? name ?? tree.rootPath : tree.names[dir],
+        dir == 0 ? name : tree.names[dir],
         tree.sizeOf(dir),
         tree.fileCountOf(dir),
         tree.dirCountOf(dir),
@@ -327,21 +324,14 @@ class DiskDatabase {
     required String parentPath,
     bool directoriesOnly = false,
     String sortBy = 'size',
-    bool descending = true,
-    int? limit,
     int minSize = 0,
   }) {
-    final chain = _resolve(scanId, parentPath);
-    if (chain == null) return const [];
-    final parent = chain.last;
-    final depth = chain.length;
+    final parent = _resolve(scanId, parentPath)?.last;
+    if (parent == null) return const [];
 
     int compare(FileEntry a, FileEntry b) {
-      final byName = a.name.compareTo(b.name);
-      if (sortBy == 'name') return byName;
-      final bySize = a.size.compareTo(b.size);
-      if (bySize == 0) return byName;
-      return descending ? -bySize : bySize;
+      final bySize = sortBy == 'size' ? b.size.compareTo(a.size) : 0;
+      return bySize != 0 ? bySize : a.path.compareTo(b.path);
     }
 
     final dirs = [
@@ -349,34 +339,30 @@ class DiskDatabase {
         'SELECT $_dirColumns FROM dirs '
         'WHERE scan_id = ? AND parent_id = ? AND size >= ?',
         [scanId, parent.id, minSize],
-      ))
-        _DirRow(row).toEntry(parentPath, depth),
+      ).map(_DirRow.new))
+        row.toEntry(joinPath(parentPath, row.name)),
     ]..sort(compare);
-    if (directoriesOnly) return limit == null ? dirs : dirs.take(limit).toList();
+    if (directoriesOnly) return dirs;
 
     final files = [
       for (final file in FileListBuilder.unpack(_filesOf(scanId, parent)))
-        if (file.size >= minSize)
-          FileEntry(
-            path: joinPath(parentPath, file.name),
-            isDirectory: false,
-            size: file.size,
-            depth: depth,
-            parentPath: parentPath,
-            isDuplicate: file.isDuplicate,
-          ),
+        if (file.size >= minSize) _toFileEntry(parentPath, file),
     ]..sort(compare);
-    final entries = dirs.followedBy(files);
-    return (limit == null ? entries : entries.take(limit)).toList();
+    return [...dirs, ...files];
   }
+
+  static FileEntry _toFileEntry(String parentPath, PackedFile file) =>
+      FileEntry(
+        path: joinPath(parentPath, file.name),
+        isDirectory: false,
+        size: file.size,
+        isDuplicate: file.isDuplicate,
+      );
 
   /// A single file or directory.
   FileEntry? getEntry(int scanId, String path) {
-    final chain = _resolve(scanId, path);
-    if (chain != null) {
-      final parentPath = chain.length == 1 ? null : p.dirname(path);
-      return chain.last.toEntry(parentPath, chain.length - 1, path: path);
-    }
+    final dir = _resolve(scanId, path)?.last;
+    if (dir != null) return dir.toEntry(path);
     return queryEntries(scanId: scanId, parentPath: p.dirname(path))
         .where((entry) => entry.path == path)
         .firstOrNull;
@@ -389,16 +375,12 @@ class DiskDatabase {
   /// Files that were added, changed or deleted and folders that were deleted
   /// are updated along with the sizes of all directories above. Folders the
   /// scan does not know are only returned, since their size takes a scan.
-  DirectoryChanges refreshDirectory(
-    int scanId,
-    String path,
-    DirectoryLister lister,
-  ) {
+  DirectoryChanges refreshDirectory(int scanId, String path) {
     final files = <({String name, int size, int device, int shareId})>[];
     final folders = <String>{};
     final links = <String>{};
     var overhead = 0;
-    final isReadable = lister.list(path, (entry) {
+    final isReadable = _lister.list(path, (entry) {
       if (entry.kind == EntryKind.self || entry.kind == EntryKind.link) {
         overhead += entry.allocatedSize;
       }
@@ -416,109 +398,80 @@ class DiskDatabase {
     });
     if (!isReadable) return const DirectoryChanges();
 
-    List<FileEntry> toEntries() => [
-      for (final file in files)
-        FileEntry(
-          path: joinPath(path, file.name),
-          isDirectory: false,
-          size: file.size,
-          depth: 0,
-          parentPath: path,
-        ),
-    ];
-
     final chain = _resolve(scanId, path);
-    final dir = chain?.last;
     // The total of a collapsed folder already includes these files.
-    if (dir == null || dir.isCollapsed) {
-      return DirectoryChanges(unknownFolders: folders, unsavedFiles: toEntries());
+    if (chain == null || chain.last.isCollapsed) {
+      return DirectoryChanges(
+        unknownFolders: folders,
+        unsavedFiles: [
+          for (final (:name, :size, device: _, shareId: _) in files)
+            _toFileEntry(path, (name: name, size: size, isDuplicate: false)),
+        ],
+      );
     }
 
-    final storedFolders = {
-      for (final row in _db.select(
-        'SELECT $_dirColumns FROM dirs WHERE scan_id = ? AND parent_id = ?',
-        [scanId, dir.id],
-      ))
-        row['name'] as String: _DirRow(row),
-    };
-    final deletedFolders = [
-      for (final folder in storedFolders.values)
-        if (!folders.contains(folder.name) &&
-            !(folder.isFollowedLink && links.contains(folder.name)))
-          folder,
-    ];
-    final unknownFolders = folders.difference(storedFolders.keys.toSet());
+    final dir = chain.last;
+    final keptFolders = <_DirRow>[];
+    final deletedFolders = <_DirRow>[];
+    for (final folder in _db.select(
+      'SELECT $_dirColumns FROM dirs WHERE scan_id = ? AND parent_id = ?',
+      [scanId, dir.id],
+    ).map(_DirRow.new)) {
+      final exists =
+          folders.remove(folder.name) ||
+          folder.isFollowedLink && links.contains(folder.name);
+      (exists ? keptFolders : deletedFolders).add(folder);
+    }
+    final changes = DirectoryChanges(unknownFolders: folders);
 
-    final storedFiles = FileListBuilder.unpack(_filesOf(scanId, dir));
     final (:current, :owned, :hasNewOwned) = _settle(scanId, dir.id, files);
-
-    // What the folder itself and its symbolic links take on some systems.
-    var storedOverhead = dir.size;
-    for (final folder in storedFolders.values) {
-      storedOverhead -= folder.size;
+    var size = overhead;
+    var fileCount = current.length;
+    var dirCount = keptFolders.length;
+    for (final file in current) {
+      size += file.size;
     }
-    for (final file in storedFiles) {
-      storedOverhead -= file.size;
+    for (final folder in keptFolders) {
+      size += folder.size;
+      fileCount += folder.fileCount;
+      dirCount += folder.dirCount;
     }
     if (deletedFolders.isEmpty &&
-        overhead == storedOverhead &&
+        size == dir.size &&
         !hasNewOwned &&
-        _sameFiles(storedFiles, current)) {
-      return DirectoryChanges(unknownFolders: unknownFolders);
+        _sameFiles(FileListBuilder.unpack(_filesOf(scanId, dir)), current)) {
+      return changes;
     }
 
     try {
       _transaction(() {
-        final builder = FileListBuilder();
-        for (final file in current) {
-          final name = utf8.encode(file.name);
-          builder.add(
-            name,
-            0,
-            name.length,
-            size: file.size,
-            isDuplicate: file.isDuplicate,
-          );
-        }
-        _db.execute(
-          'UPDATE dirs SET files = ? '
-          'WHERE scan_id = ? AND parent_id = ? AND id = ?',
-          [builder.takePacked(), scanId, dir.parentId, dir.id],
-        );
-        var size = overhead - storedOverhead;
-        var fileCount = current.length - storedFiles.length;
-        var dirCount = 0;
-        for (final file in current) {
-          size += file.size;
-        }
-        for (final file in storedFiles) {
-          size -= file.size;
-        }
         _deleteTrees(scanId, deletedFolders);
-        _db.execute(
-          'DELETE FROM share_owners WHERE scan_id = ? AND dir_id = ?',
-          [scanId, dir.id],
-        );
+        _db
+          ..execute(
+            'DELETE FROM share_owners WHERE scan_id = ? AND dir_id = ?',
+            [scanId, dir.id],
+          )
+          ..execute(
+            'UPDATE dirs SET files = ? '
+            'WHERE scan_id = ? AND parent_id = ? AND id = ?',
+            [FileListBuilder.pack(current), scanId, dir.parentId, dir.id],
+          );
         for (final key in owned) {
           _setOwner(scanId, key, dir.id);
         }
-        for (final folder in deletedFolders) {
-          size -= folder.size;
-          fileCount -= folder.fileCount;
-          dirCount -= folder.dirCount + 1;
-        }
         _addToAll(
           scanId,
-          chain!,
-          size: size,
-          files: fileCount,
-          dirs: dirCount,
+          chain,
+          size: size - dir.size,
+          files: fileCount - dir.fileCount,
+          dirs: dirCount - dir.dirCount,
         );
       });
-    } on SqliteException {
-      // Another process is writing. The next refresh catches up.
+    } on SqliteException catch (error) {
+      // While another process is writing, leave it to the next refresh.
+      if (error.resultCode != SqlError.SQLITE_BUSY) rethrow;
     }
-    return DirectoryChanges(unknownFolders: unknownFolders);
+    return changes;
   }
 
   /// Decides which of the [files] in directory [dirId] add to its size, and
@@ -556,30 +509,14 @@ class DiskDatabase {
   void _setOwner(int scanId, ShareKey key, int dirId) =>
       _insertOwner.execute([scanId, key.device, key.id, dirId]);
 
-  static bool _sameFiles(List<PackedFile> a, List<PackedFile> b) {
-    if (a.length != b.length) return false;
-    final byName = {for (final file in a) file.name: file};
-    return b.every((file) => byName[file.name] == file);
-  }
-
-  /// Forgets a file or directory that was deleted from the disk.
-  void removePath(int scanId, String path) {
-    final lister = DirectoryLister();
-    refreshDirectory(scanId, p.dirname(path), lister);
-    lister.dispose();
-  }
+  static bool _sameFiles(List<PackedFile> a, List<PackedFile> b) =>
+      a.length == b.length && a.toSet().containsAll(b);
 
   // Deleting scans
 
   void deleteScan(int scanId) {
     _transaction(() => _deleteScanRows(scanId));
     _db.execute('VACUUM');
-  }
-
-  void deleteScansForPath(String rootPath) {
-    for (final scan in getAllScans()) {
-      if (scan.rootPath == rootPath) deleteScan(scan.id);
-    }
   }
 
   void deleteAll() {
@@ -593,21 +530,18 @@ class DiskDatabase {
   }
 
   void close() {
+    if (_isClosed) return;
+    _isClosed = true;
     _selectOwner.close();
     _insertOwner.close();
+    _lister.dispose();
     _db.close();
   }
 
-  void _deleteScanRows(int scanId) {
-    // Deleting without a condition drops whole pages instead of rows.
-    final isOnlyScan =
-        _db.select('SELECT 1 FROM scans WHERE id <> ?', [scanId]).isEmpty;
-    final condition = isOnlyScan ? '' : 'WHERE scan_id = $scanId';
-    _db
-      ..execute('DELETE FROM dirs $condition')
-      ..execute('DELETE FROM share_owners $condition')
-      ..execute('DELETE FROM scans WHERE id = ?', [scanId]);
-  }
+  void _deleteScanRows(int scanId) => _db
+    ..execute('DELETE FROM dirs WHERE scan_id = ?', [scanId])
+    ..execute('DELETE FROM share_owners WHERE scan_id = ?', [scanId])
+    ..execute('DELETE FROM scans WHERE id = ?', [scanId]);
 
   /// Deletes sibling directories with everything below them, and with their
   /// claims on shared data.
@@ -750,12 +684,10 @@ class _DirRow {
   bool get isCollapsed => flags & ScanTree.flagCollapsed != 0;
   bool get isFollowedLink => flags & ScanTree.flagFollowedLink != 0;
 
-  FileEntry toEntry(String? parentPath, int depth, {String? path}) => FileEntry(
-    path: path ?? joinPath(parentPath!, name),
+  FileEntry toEntry(String path) => FileEntry(
+    path: path,
     isDirectory: true,
     size: size,
-    depth: depth,
-    parentPath: parentPath,
     isUnreadable: flags & ScanTree.flagUnreadable != 0,
     isCollapsed: isCollapsed,
     fileCount: fileCount,

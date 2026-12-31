@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:args/command_runner.dart';
 
+import '../display/date_formatter.dart';
 import '../display/size_formatter.dart';
 import 'open_cache.dart';
 import 'target_path.dart';
@@ -54,7 +55,7 @@ class CleanCommand extends Command<void> {
           stdout.writeln(
             '    ${i + 1}. ${scan.rootPath} '
             '(${SizeFormatter.format(scan.totalSize)}, '
-            '${_formatDate(scan.scannedAt)})',
+            '${formatDate(scan.scannedAt)})',
           );
         }
         stdout.writeln('');
@@ -77,24 +78,16 @@ class CleanCommand extends Command<void> {
         return;
       }
 
-      // Remove scan for specific path
       final targetPath = resolveTargetPath(rest.first);
       final scan = db.getLatestScan(targetPath);
       if (scan == null) {
         stderr.writeln('No cached scan found for: $targetPath');
         return;
       }
-      db.deleteScansForPath(targetPath);
+      db.deleteScan(scan.id);
       stdout.writeln('  🧹 Removed cached scan data for: $targetPath');
     } finally {
       db.close();
     }
   }
-
-  String _formatDate(DateTime dt) {
-    return '${dt.year}-${_pad(dt.month)}-${_pad(dt.day)} '
-        '${_pad(dt.hour)}:${_pad(dt.minute)}';
-  }
-
-  String _pad(int n) => n.toString().padLeft(2, '0');
 }

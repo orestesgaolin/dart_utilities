@@ -1,4 +1,6 @@
-/// Data models for disk scanner entries.
+import '../scanner/volume_usage.dart';
+
+/// A stored scan.
 class ScanRecord {
   final int id;
   final String rootPath;
@@ -8,7 +10,9 @@ class ScanRecord {
   final int totalSize;
   final int fileCount;
   final int dirCount;
-  final String status; // 'complete', 'interrupted'
+
+  /// The scan was stopped before it saw everything.
+  final bool isPartial;
 
   /// Hard links and clones that were found but not counted again, and the
   /// bytes they would have added.
@@ -18,39 +22,27 @@ class ScanRecord {
   /// Folders that could not be read.
   final int unreadableDirs;
 
-  /// Set when a whole volume was scanned: bytes used on it according to the
-  /// file system.
-  final int? volumeUsed;
-
-  /// Bytes used by other volumes that share the same disk space.
-  final Map<String, int> otherVolumes;
-
-  /// Local snapshots, which keep deleted files on the disk.
-  final int snapshots;
+  /// Set when a whole volume was scanned.
+  final VolumeUsage? volume;
 
   ScanRecord({
     required this.id,
     required this.rootPath,
     required this.scannedAt,
     required this.totalSize,
-    this.fileCount = 0,
-    this.dirCount = 0,
-    this.status = 'complete',
-    this.duplicateFiles = 0,
-    this.duplicateBytes = 0,
-    this.unreadableDirs = 0,
-    this.volumeUsed,
-    this.otherVolumes = const {},
-    this.snapshots = 0,
+    required this.fileCount,
+    required this.dirCount,
+    required this.isPartial,
+    required this.duplicateFiles,
+    required this.duplicateBytes,
+    required this.unreadableDirs,
+    required this.volume,
   });
-
-  bool get isComplete => status == 'complete';
-  bool get isPartial => status != 'complete';
 
   /// Space that is in use on the scanned volume although no readable file
   /// accounts for it. Null when only a part of a volume was scanned.
   int? get hiddenSize {
-    final used = volumeUsed;
+    final used = volume?.used;
     if (used == null) return null;
     return used > totalSize ? used - totalSize : 0;
   }
@@ -62,8 +54,6 @@ class FileEntry {
 
   /// Allocated bytes. Zero for a duplicate, see [isDuplicate].
   final int size;
-  final int depth;
-  final String? parentPath;
 
   /// The data of this file is already counted under another path, because it
   /// is a hard link or an APFS clone.
@@ -79,7 +69,6 @@ class FileEntry {
   final int fileCount;
   final int dirCount;
 
-  /// Derived from [path] — not stored in the database.
   String get name {
     final idx = path.lastIndexOf('/');
     return idx < 0 ? path : path.substring(idx + 1);
@@ -89,8 +78,6 @@ class FileEntry {
     required this.path,
     required this.isDirectory,
     required this.size,
-    required this.depth,
-    this.parentPath,
     this.isDuplicate = false,
     this.isUnreadable = false,
     this.isCollapsed = false,

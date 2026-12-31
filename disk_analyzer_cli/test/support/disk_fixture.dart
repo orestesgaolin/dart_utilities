@@ -38,6 +38,12 @@ class DiskFixture {
       ..writeAsBytesSync(List.filled(bytes, 7), flush: true);
   }
 
+  void hardLink(String existing, String link) =>
+      run('ln', [path(existing), path(link)]);
+
+  void symlink(String target, String link) =>
+      Link(path(link)).createSync(target);
+
   void run(String executable, List<String> arguments) {
     final result = Process.runSync(
       executable,

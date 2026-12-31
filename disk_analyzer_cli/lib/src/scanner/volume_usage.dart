@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:path/path.dart' as p;
+
 /// Space used on the disk behind a scanned volume.
 ///
 /// Compared with the size of the scanned files, this shows how much space is
@@ -49,7 +51,7 @@ class VolumeUsage {
         if (mount.path == _macosDataVolume) {
           used += mount.used;
         } else {
-          others[mount.path.split('/').last] = mount.used;
+          others[p.basename(mount.path)] = mount.used;
         }
       }
       final unknown = root.total - root.available - known;

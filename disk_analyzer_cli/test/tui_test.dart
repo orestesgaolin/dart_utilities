@@ -47,8 +47,8 @@ void main() {
       ..write('big/data.bin', 3 << 20)
       ..write('small/data.bin', 1 << 20)
       ..write('small/doomed.bin', 1 << 20)
-      ..run('ln', ['big/data.bin', 'small/link.bin'])
-      ..run('ln', ['-s', '/usr', 'link_to_dir']);
+      ..hardLink('big/data.bin', 'small/link.bin')
+      ..symlink('/usr', 'link_to_dir');
     await disk.scan();
 
     await testNocterm('browse', (tester) async {
@@ -67,7 +67,7 @@ void main() {
       expect(line(tester, 'link.bin'), contains('0 B'));
       expect(line(tester, 'new'), contains('?'));
 
-      // Scan the new folder in the background, as with the "a" shortcut.
+      // "a" scans unknown folders in the background.
       await tester.sendKey(LogicalKey.keyA);
       await waitFor(
         tester,

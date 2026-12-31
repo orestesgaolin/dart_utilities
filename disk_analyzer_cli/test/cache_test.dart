@@ -1,7 +1,6 @@
 import 'dart:io';
 
 import 'package:disk_analyzer_cli/disk_analyzer_cli.dart';
-import 'package:disk_analyzer_cli/src/scanner/directory_lister.dart';
 import 'package:sqlite3/sqlite3.dart';
 import 'package:test/test.dart';
 
@@ -13,18 +12,8 @@ void main() {
   setUp(() => disk = DiskFixture());
   tearDown(() => disk.dispose());
 
-  DirectoryChanges refresh(String relative) {
-    final lister = DirectoryLister();
-    try {
-      return disk.db.refreshDirectory(
-        disk.stored.id,
-        relative.isEmpty ? disk.root : disk.path(relative),
-        lister,
-      );
-    } finally {
-      lister.dispose();
-    }
-  }
+  DirectoryChanges refresh(String relative) =>
+      disk.db.refreshDirectory(disk.stored.id, disk.path(relative));
 
   test('scanning a subfolder again updates all folders above it', () async {
     disk
@@ -53,8 +42,8 @@ void main() {
     disk.write('a/data.bin', 1 << 20);
     Directory(disk.path('b/node_modules')).createSync(recursive: true);
     disk
-      ..run('ln', ['a/data.bin', 'b/link.bin'])
-      ..run('ln', ['a/data.bin', 'b/node_modules/link.bin']);
+      ..hardLink('a/data.bin', 'b/link.bin')
+      ..hardLink('a/data.bin', 'b/node_modules/link.bin');
     await disk.scan(collapsed: ['node_modules']);
     expect(disk.stored.totalSize, 1 << 20);
 
@@ -75,8 +64,8 @@ void main() {
       ..write('a/data.bin', 1 << 20)
       ..write('b/other.bin', 10)
       ..write('c/other.bin', 10)
-      ..run('ln', ['a/data.bin', 'b/link.bin'])
-      ..run('ln', ['a/data.bin', 'c/link.bin']);
+      ..hardLink('a/data.bin', 'b/link.bin')
+      ..hardLink('a/data.bin', 'c/link.bin');
     await disk.scan();
 
     Directory(disk.path('a')).deleteSync(recursive: true);
@@ -87,7 +76,7 @@ void main() {
     expect(disk.entry('c/link.bin').isDuplicate, isTrue);
     expect(disk.stored.totalSize, disk.du(''));
 
-    disk.run('ln', ['c/link.bin', 'c/again.bin']);
+    disk.hardLink('c/link.bin', 'c/again.bin');
     File(disk.path('b/link.bin')).deleteSync();
     refresh('b');
     await disk.scan(relative: 'c');
@@ -100,7 +89,7 @@ void main() {
       ..write('b/other.bin', 10);
     await disk.scan();
 
-    disk.run('ln', ['a/data.bin', 'b/link.bin']);
+    disk.hardLink('a/data.bin', 'b/link.bin');
     refresh('b');
     refresh('a');
     expect(disk.stored.totalSize, disk.du(''));
@@ -109,7 +98,7 @@ void main() {
   test('opening a folder keeps the links that a scan followed', () async {
     disk
       ..write('../outside/data.bin', 1 << 20)
-      ..run('ln', ['-s', '../outside', 'linked']);
+      ..symlink('../outside', 'linked');
     await disk.scan(followLinks: true);
     final before = disk.stored;
 
@@ -157,7 +146,7 @@ void main() {
     disk
       ..write('folder/grows.bin', 100000)
       ..write('folder/added.bin', 5000)
-      ..run('ln', ['-s', '/usr', 'folder/link']);
+      ..symlink('/usr', 'folder/link');
 
     expect(refresh('folder').unknownFolders, isEmpty);
     disk.expectMatchesDisk();
@@ -198,16 +187,17 @@ void main() {
     expect(disk.db.getAllScans().single.rootPath, disk.root);
   });
 
-  test('takes a tenth of the space of the previous format', () async {
-    // The previous format needed 617 bytes per entry in a real project tree.
+  test('the cache is smaller than the file names in it', () async {
+    var nameBytes = 0;
     for (var i = 0; i < 6000; i++) {
-      disk.write('some_module_${i ~/ 40}/lib/src/component_number_$i.dart', 1);
+      final name = 'component_number_$i.dart';
+      disk.write('some_module_${i ~/ 40}/lib/src/$name', 1);
+      nameBytes += name.length;
     }
-    final result = await disk.scan();
+    await disk.scan();
+    // Closing moves the write-ahead log into the database file.
     disk.db.close();
-    final entries = result.tree.fileCount + result.tree.dirCount;
-    expect(File(disk.dbPath).lengthSync() / entries, lessThan(61));
-    disk.db = DiskDatabase.open(disk.dbPath);
+    expect(File(disk.dbPath).lengthSync(), lessThan(nameBytes));
   });
 
   test('a cache of a previous version is discarded', () {

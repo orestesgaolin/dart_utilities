@@ -1,3 +1,4 @@
+import '../scanner/volume_usage.dart';
 import '../storage/models.dart';
 import 'size_formatter.dart';
 
@@ -8,21 +9,20 @@ import 'size_formatter.dart';
 /// the system reports.
 class ScanNotes {
   static List<String> describe(ScanRecord scan) {
-    String size(int bytes) => SizeFormatter.format(bytes);
-    final hidden = scan.hiddenSize;
-    final folders = scan.unreadableDirs == 1 ? 'folder' : 'folders';
+    final volume = scan.volume;
     return [
       if (scan.duplicateFiles > 0)
-        'Duplicates:  ${size(scan.duplicateBytes)} in ${scan.duplicateFiles} '
+        'Duplicates:  ${_size(scan.duplicateBytes)} in ${scan.duplicateFiles} '
             'hard links and clones, not counted again',
-      if (hidden != null) ...[
-        'Hidden:      ${size(hidden)} (${_hiddenCauses(scan, folders)})',
-        'Volume:      ${size(scan.volumeUsed!)} used',
+      if (volume != null) ...[
+        'Hidden:      ${_size(scan.hiddenSize!)} (${_hiddenCauses(scan)})',
+        'Volume:      ${_size(volume.used)} used',
       ] else if (scan.unreadableDirs > 0)
-        'Not counted: ${scan.unreadableDirs} $folders without read permission',
-      if (scan.otherVolumes.isNotEmpty)
-        'Other:       ${size(scan.otherVolumes.values.fold(0, (a, b) => a + b))}'
-            ' on volumes sharing the disk (${_otherVolumes(scan)})',
+        'Not counted: ${_count(scan.unreadableDirs, 'folder')} without read '
+            'permission',
+      if (volume != null && volume.otherVolumes.isNotEmpty)
+        'Other:       ${_size(volume.otherVolumesUsed)} on volumes sharing the '
+            'disk (${_otherVolumes(volume)})',
     ];
   }
 
@@ -30,28 +30,37 @@ class ScanNotes {
   static String? summarize(ScanRecord scan) {
     final parts = [
       if (scan.hiddenSize case final hidden? when hidden > 0)
-        '+ ${SizeFormatter.format(hidden)} hidden system data',
+        '+ ${_size(hidden)} hidden system data',
       if (scan.duplicateBytes > 0)
-        '${SizeFormatter.format(scan.duplicateBytes)} of duplicates not counted',
-      if (scan.unreadableDirs > 0) '${scan.unreadableDirs} unreadable folders',
+        '${_size(scan.duplicateBytes)} of duplicates not counted',
+      if (scan.unreadableDirs > 0)
+        _count(scan.unreadableDirs, 'unreadable folder'),
     ];
     return parts.isEmpty ? null : parts.join('  \u{00b7}  ');
   }
 
-  static String _hiddenCauses(ScanRecord scan, String folders) => [
-    if (scan.unreadableDirs > 0) '${scan.unreadableDirs} unreadable $folders',
-    if (scan.snapshots > 0)
-      '${scan.snapshots} ${scan.snapshots == 1 ? 'snapshot' : 'snapshots'} '
-          'keeping deleted files',
-    'deleted files still open',
-    'metadata',
-  ].join(', ');
+  static String _hiddenCauses(ScanRecord scan) {
+    final snapshots = scan.volume!.snapshots;
+    return [
+      if (scan.unreadableDirs > 0)
+        _count(scan.unreadableDirs, 'unreadable folder'),
+      if (snapshots > 0)
+        '${_count(snapshots, 'snapshot')} keeping deleted files',
+      'deleted files still open',
+      'metadata',
+    ].join(', ');
+  }
 
-  static String _otherVolumes(ScanRecord scan) {
-    final volumes = scan.otherVolumes.entries.toList()
+  static String _otherVolumes(VolumeUsage volume) {
+    final volumes = volume.otherVolumes.entries.toList()
       ..sort((a, b) => b.value.compareTo(a.value));
     return volumes
-        .map((volume) => '${volume.key} ${SizeFormatter.format(volume.value)}')
+        .map((volume) => '${volume.key} ${_size(volume.value)}')
         .join(', ');
   }
+
+  static String _size(int bytes) => SizeFormatter.format(bytes);
+
+  static String _count(int count, String noun) =>
+      '$count $noun${count == 1 ? '' : 's'}';
 }

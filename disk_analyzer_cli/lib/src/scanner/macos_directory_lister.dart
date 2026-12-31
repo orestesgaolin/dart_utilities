@@ -66,14 +66,13 @@ class MacosDirectoryLister implements DirectoryLister {
   late final ByteData _data = ByteData.sublistView(_bytes);
   final _entry = RawEntry();
 
-  /// Clone attributes need macOS 13; older systems reject the whole request.
-  late final bool _supportsClones;
+  int _options = 0;
 
   MacosDirectoryLister() {
     _entry.nameBytes = _bytes;
     _requestAttributes(clones: true);
-    _supportsClones = _read('/', (_) {});
-    if (!_supportsClones) _requestAttributes(clones: false);
+    // Clone attributes need macOS 13; older systems reject the whole request.
+    if (!list('/', (_) {})) _requestAttributes(clones: false);
   }
 
   void _requestAttributes({required bool clones}) {
@@ -92,13 +91,8 @@ class MacosDirectoryLister implements DirectoryLister {
     _options = _optNoFollow | (clones ? _optExtendedAttrs : 0);
   }
 
-  int _options = 0;
-
   @override
-  bool list(String path, void Function(RawEntry entry) onEntry) =>
-      _read(path, onEntry);
-
-  bool _read(String path, void Function(RawEntry entry) onEntry) {
+  bool list(String path, void Function(RawEntry entry) onEntry) {
     final pathPointer = path.toNativeUtf8(allocator: malloc);
     final fd = _open(pathPointer, _openFlags);
     malloc.free(pathPointer);

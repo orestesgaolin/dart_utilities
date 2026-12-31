@@ -504,7 +504,7 @@ Future<_BenchmarkResult> _runScannerOnly({
   required String fixturePath,
   required int iteration,
 }) async {
-  final scanner = DiskScanner(collapsedDirs: const []);
+  final scanner = DiskScanner();
   final stopwatch = Stopwatch()..start();
   final tree = await scanner.scan(fixturePath);
   tree.finish();
@@ -546,7 +546,7 @@ Future<_BenchmarkResult> _runSqliteScan({
   final stopwatch = Stopwatch()..start();
   try {
     final db = DiskDatabase.open(dbPath);
-    final tree = await DiskScanner(collapsedDirs: const []).scan(fixturePath);
+    final tree = await DiskScanner().scan(fixturePath);
     db.saveScan(tree);
     // Closing moves the write-ahead log into the database file.
     db.close();
@@ -602,6 +602,7 @@ Future<_BenchmarkResult> _runCliScan({
       environment: {...Platform.environment, 'HOME': home.path},
     );
     final parsed = _parseCliSummary(result.stdoutText);
+    final cache = File(p.join(home.path, '.disk_cleaner', 'cache.db'));
     _printRun(
       profile,
       'cli-dart-run',
@@ -621,9 +622,7 @@ Future<_BenchmarkResult> _runCliScan({
       totalSize: null,
       fileCount: parsed['files'],
       dirCount: parsed['directories'],
-      cacheBytes: File(
-        p.join(home.path, '.disk_cleaner', 'cache.db'),
-      ).lengthSync(),
+      cacheBytes: cache.existsSync() ? cache.lengthSync() : null,
       stdoutTail: _tail(result.stdoutText),
       stderrTail: _tail(result.stderrText),
     );

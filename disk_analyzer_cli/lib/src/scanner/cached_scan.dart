@@ -41,12 +41,7 @@ Future<CachedScan> scanIntoCache(
   ScanProgressCallback? onProgress,
   void Function(ScanRecord parent, String scannedPath)? onMerge,
 }) async {
-  final directory = Directory(path);
-  if (!directory.existsSync()) {
-    throw ArgumentError('Directory does not exist: $path');
-  }
-  final target = directory.resolveSymbolicLinksSync();
-
+  final target = Directory(path).resolveSymbolicLinksSync();
   final parent = scanId != null
       ? db.getScan(scanId)
       : db.findScanContaining(target);
@@ -57,27 +52,20 @@ Future<CachedScan> scanIntoCache(
       isWithin(parent.rootPath, target) &&
       !_crossesMountPoint(parent.rootPath, target);
 
-  if (!isMerging) {
-    final tree = await scanner.scan(target, onProgress: onProgress);
-    final savedId = db.saveScan(
-      tree,
-      volume: await VolumeUsage.ofRoot(target),
-    );
-    return CachedScan(
-      scan: db.getScan(savedId)!,
-      scannedPath: target,
-      tree: tree,
-    );
-  }
+  final scannedPath = isMerging ? db.attachPointFor(parent.id, target) : target;
+  if (isMerging) onMerge?.call(parent, scannedPath);
 
-  final scannedPath = db.attachPointFor(parent.id, target);
-  onMerge?.call(parent, scannedPath);
   final tree = await scanner.scan(scannedPath, onProgress: onProgress);
-  db.replaceSubtree(parent.id, tree);
-  final volume = await VolumeUsage.ofRoot(parent.rootPath);
-  if (volume != null) db.updateVolumeUsage(parent.id, volume);
+  final int savedId;
+  if (isMerging) {
+    savedId = parent.id;
+    final volume = await VolumeUsage.ofRoot(parent.rootPath);
+    db.replaceSubtree(savedId, tree, volume: volume);
+  } else {
+    savedId = db.saveScan(tree, volume: await VolumeUsage.ofRoot(target));
+  }
   return CachedScan(
-    scan: db.getScan(parent.id)!,
+    scan: db.getScan(savedId)!,
     scannedPath: scannedPath,
     tree: tree,
   );

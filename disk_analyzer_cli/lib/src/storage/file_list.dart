@@ -35,9 +35,6 @@ class FileListBuilder {
   Uint8List _bytes = Uint8List(4096);
   int _length = 0;
 
-  int get length => _length;
-  bool get isEmpty => _length == 0;
-
   void clear() => _length = 0;
 
   void add(
@@ -84,6 +81,21 @@ class FileListBuilder {
   void _reserve(int extra) {
     if (_length + extra <= _bytes.length) return;
     _bytes = Uint8List((_length + extra) * 2)..setRange(0, _length, _bytes);
+  }
+
+  static Uint8List? pack(Iterable<PackedFile> files) {
+    final builder = FileListBuilder();
+    for (final file in files) {
+      final name = utf8.encode(file.name);
+      builder.add(
+        name,
+        0,
+        name.length,
+        size: file.size,
+        isDuplicate: file.isDuplicate,
+      );
+    }
+    return builder.takePacked();
   }
 
   static List<PackedFile> unpack(Uint8List? packed) {

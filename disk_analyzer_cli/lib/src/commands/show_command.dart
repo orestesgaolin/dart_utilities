@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:args/command_runner.dart';
 
+import '../display/date_formatter.dart';
 import '../display/scan_notes.dart';
 import '../display/size_formatter.dart';
 import '../display/tree_renderer.dart';
@@ -66,19 +67,9 @@ class ShowCommand extends Command<void> {
         return;
       }
 
-      final rest = argResults!.rest;
-      final targetPath = rest.isEmpty ? Directory.current.path : rest.first;
-      final absPath = resolveTargetPath(targetPath);
-
-      // Find the relevant scan
-      var scan = db.getLatestScan(absPath);
-      scan ??= db.findScanContaining(absPath);
-
-      if (scan == null) {
-        stderr.writeln('No cached scan data found for: $absPath');
-        stderr.writeln('Run `disk_analyzer_cli scan $absPath` first.');
-        return;
-      }
+      final absPath = targetPathOf(argResults!);
+      final scan = findScanOrExplain(db, absPath);
+      if (scan == null) return;
 
       final depthStr = argResults!.option('depth')!;
       final maxDisplayDepth = int.parse(depthStr);
@@ -89,7 +80,6 @@ class ShowCommand extends Command<void> {
       final minSize = minSizeStr != null ? SizeFormatter.parse(minSizeStr) : null;
       final dirsOnly = argResults!.flag('dirs-only');
 
-      // Get the root entry for the target path
       final rootEntry = db.getEntry(scan.id, absPath);
       final totalSize = rootEntry?.size ?? scan.totalSize;
 
@@ -103,11 +93,10 @@ class ShowCommand extends Command<void> {
       ));
 
       if (scan.isPartial) {
-        stdout.writeln('  ⚠️  This scan is ${scan.status} — results may be incomplete.');
+        stdout.writeln('  ⚠️  This scan is interrupted — results may be incomplete.');
         stdout.writeln('');
       }
 
-      // Recursively display the tree
       _printLevel(
         db: db,
         scanId: scan.id,
@@ -156,7 +145,6 @@ class ShowCommand extends Command<void> {
       maxItems: top,
     ));
 
-    // Recurse into subdirectories
     if (currentDepth + 1 < maxDepth) {
       for (final entry in entries.take(top ?? entries.length)) {
         if (entry.isDirectory) {
@@ -188,26 +176,14 @@ class ShowCommand extends Command<void> {
     stdout.writeln('  📋 Cached Scans');
     stdout.writeln('  ${'─' * 60}');
     for (final scan in scans) {
-      final statusIcon = switch (scan.status) {
-        'complete' => '✅',
-        'scanning' => '🔄',
-        'interrupted' => '⚠️',
-        _ => '❓',
-      };
+      final statusIcon = scan.isPartial ? '⚠️' : '✅';
       stdout.writeln(
         '  $statusIcon #${scan.id.toString().padLeft(3)}  '
         '${SizeFormatter.format(scan.totalSize).padLeft(10)}  '
         '${scan.rootPath}  '
-        '(${_formatDate(scan.scannedAt)})',
+        '(${formatDate(scan.scannedAt)})',
       );
     }
     stdout.writeln('');
   }
-
-  String _formatDate(DateTime dt) {
-    return '${dt.year}-${_pad(dt.month)}-${_pad(dt.day)} '
-        '${_pad(dt.hour)}:${_pad(dt.minute)}';
-  }
-
-  String _pad(int n) => n.toString().padLeft(2, '0');
 }

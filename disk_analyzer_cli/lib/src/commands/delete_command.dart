@@ -42,13 +42,15 @@ class DeleteCommand extends Command<void> {
       return;
     }
 
-    final targetPath = p.canonicalize(rest.first);
+    // A symbolic link is deleted itself, so only resolve the way to it.
+    final path = p.canonicalize(rest.first);
+    final targetPath = p.join(
+      resolveTargetPath(p.dirname(path)),
+      p.basename(path),
+    );
     final force = argResults!.flag('force');
     final dryRun = argResults!.flag('dry-run');
 
-    // Check if path exists
-    // Never look through a symbolic link: only the link would be deleted, so
-    // the size of its target must not be reported as freed.
     final type = FileSystemEntity.typeSync(targetPath, followLinks: false);
     if (type == FileSystemEntityType.notFound) {
       stderr.writeln('Error: Path does not exist: $targetPath');
@@ -95,15 +97,12 @@ class DeleteCommand extends Command<void> {
 
       final db = openCache();
       try {
-        final cachedPath = p.join(
-          resolveTargetPath(p.dirname(targetPath)),
-          p.basename(targetPath),
-        );
-        final scan = db.findScanContaining(cachedPath);
-        if (scan?.rootPath == cachedPath) {
-          db.deleteScan(scan!.id);
-        } else if (scan != null) {
-          db.removePath(scan.id, cachedPath);
+        final scan = db.findScanContaining(targetPath);
+        if (scan == null) return;
+        if (scan.rootPath == targetPath) {
+          db.deleteScan(scan.id);
+        } else if (db.getEntry(scan.id, targetPath) != null) {
+          db.refreshDirectory(scan.id, p.dirname(targetPath));
           stdout.writeln('  ℹ️  Updated the cached scan of ${scan.rootPath}.');
         }
       } finally {
@@ -117,14 +116,14 @@ class DeleteCommand extends Command<void> {
   /// Bytes on disk, which is what deleting frees at most.
   Future<int> _allocatedSize(String path, FileSystemEntityType type) async {
     if (type == FileSystemEntityType.directory) {
-      final tree = await DiskScanner().scan(path);
+      final tree = await DiskScanner(maxDepth: 0).scan(path);
       tree.finish();
       return tree.totalSize;
     }
     var size = 0;
     final name = p.basename(path);
     final lister = DirectoryLister();
-    lister.list(resolveTargetPath(p.dirname(path)), (entry) {
+    lister.list(p.dirname(path), (entry) {
       if (entry.kind == EntryKind.file && entry.name == name) {
         size = entry.allocatedSize;
       }

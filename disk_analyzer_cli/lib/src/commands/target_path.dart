@@ -1,6 +1,14 @@
 import 'dart:io';
 
+import 'package:args/args.dart';
 import 'package:path/path.dart' as p;
+
+import '../storage/database.dart';
+import '../storage/models.dart';
+
+/// The path given on the command line, or else the current directory.
+String targetPathOf(ArgResults arguments) =>
+    resolveTargetPath(arguments.rest.firstOrNull ?? Directory.current.path);
 
 /// The path under which [path] is stored in the cache.
 ///
@@ -13,4 +21,15 @@ String resolveTargetPath(String path) {
   } on FileSystemException {
     return absolute; // Deleted since it was scanned.
   }
+}
+
+/// The scan that [path] is part of, or null after telling how to get one.
+ScanRecord? findScanOrExplain(DiskDatabase db, String path) {
+  final scan = db.findScanContaining(path);
+  if (scan == null) {
+    stderr
+      ..writeln('No cached scan data found for: $path')
+      ..writeln('Run `disk_analyzer_cli scan $path` first.');
+  }
+  return scan;
 }

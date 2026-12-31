@@ -41,8 +41,6 @@ class WalkSignals {
   WalkSignals(this._memory);
   WalkSignals.fromAddress(int address) : _memory = Pointer.fromAddress(address);
 
-  static const int byteCount = 8;
-
   int get address => _memory.address;
 
   bool get isCancelled => _memory[0] != 0;
@@ -207,12 +205,7 @@ class _Walker {
 
   void _listDirectory(WalkTask task) {
     _task = task;
-    _files.clear();
-    _size = 0;
-    _fileCount = 0;
-    _dirCount = 0;
-    _sharedKeys.clear();
-    _sharedPositions.clear();
+    _reset();
 
     var flags = 0;
     if (!_lister.list(task.path, _onEntry)) {
@@ -225,10 +218,7 @@ class _Walker {
       } else {
         // Deleted while it was being read: its files are gone as well.
         flags = ScanTree.flagVanished;
-        _size = 0;
-        _fileCount = 0;
-        _sharedPositions.clear();
-        _files.clear();
+        _reset();
       }
     }
 
@@ -257,6 +247,15 @@ class _Walker {
             ? null
             : _files.takePacked(),
       );
+  }
+
+  void _reset() {
+    _files.clear();
+    _size = 0;
+    _fileCount = 0;
+    _dirCount = 0;
+    _sharedKeys.clear();
+    _sharedPositions.clear();
   }
 
   void _onEntry(RawEntry entry) {

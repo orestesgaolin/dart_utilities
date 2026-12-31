@@ -73,7 +73,7 @@ class TreeRenderer {
     for (final note in notes) {
       buf.writeln('  $note');
     }
-    buf.writeln('  Scanned at:  ${_formatDate(scannedAt)}');
+    buf.writeln('  Scanned at:  ${'$scannedAt'.substring(0, 19)}');
     buf.writeln('  ${'─' * 60}');
     buf.writeln('');
     return buf.toString();
@@ -95,11 +95,4 @@ class TreeRenderer {
     final filled = (ratio * _barWidth).round().clamp(0, _barWidth);
     return _barFull * filled + _barEmpty * (_barWidth - filled);
   }
-
-  static String _formatDate(DateTime dt) {
-    return '${dt.year}-${_pad(dt.month)}-${_pad(dt.day)} '
-        '${_pad(dt.hour)}:${_pad(dt.minute)}:${_pad(dt.second)}';
-  }
-
-  static String _pad(int n) => n.toString().padLeft(2, '0');
 }

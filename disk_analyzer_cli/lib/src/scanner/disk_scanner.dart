@@ -86,8 +86,8 @@ class DiskScanner {
     }
     final resolvedRoot = root.resolveSymbolicLinksSync();
 
-    final memory = calloc<Int8>(WalkSignals.byteCount);
-    final signals = _signals = WalkSignals(memory.cast());
+    final memory = calloc<Int32>(2);
+    final signals = _signals = WalkSignals(memory);
     if (_isCancelled) signals.cancel();
     final timer = timeout == null ? null : Timer(timeout!, cancel);
     try {
@@ -122,7 +122,6 @@ class _Coordinator {
 
   final _inbox = ReceivePort();
   final _errors = ReceivePort();
-  final _exits = ReceivePort();
   final _workers = <int, SendPort>{};
   final _idle = <int>{};
   final _queue = <WalkTask>[];
@@ -146,10 +145,7 @@ class _Coordinator {
 
   Future<ScanTree> run() async {
     final done = Completer<void>();
-    final allExited = Completer<void>();
-    var spawned = 0;
-    var exited = 0;
-    var isClosing = false;
+    final exits = <Future<void>>[];
 
     _errors.listen((error) {
       if (done.isCompleted) return;
@@ -158,10 +154,6 @@ class _Coordinator {
         StateError('Scan worker failed: ${details[0]}'),
         StackTrace.fromString('${details[1]}'),
       );
-    });
-    _exits.listen((_) {
-      exited++;
-      if (isClosing && exited == spawned) allExited.complete();
     });
     _inbox.listen((message) {
       if (done.isCompleted) {
@@ -179,19 +171,25 @@ class _Coordinator {
     _queue.add(WalkTask(0, tree.rootPath, 0));
     try {
       for (var i = 0; i < workerCount && !done.isCompleted; i++) {
-        await Isolate.spawn(
-          walkWorkerMain,
-          WalkWorkerConfig(
-            index: i,
-            coordinator: _inbox.sendPort,
-            signalsAddress: signals.address,
-            options: options,
-          ),
-          onError: _errors.sendPort,
-          onExit: _exits.sendPort,
-          debugName: 'disk-walker-$i',
-        );
-        spawned++;
+        final exitPort = ReceivePort();
+        try {
+          await Isolate.spawn(
+            walkWorkerMain,
+            WalkWorkerConfig(
+              index: i,
+              coordinator: _inbox.sendPort,
+              signalsAddress: signals.address,
+              options: options,
+            ),
+            onError: _errors.sendPort,
+            onExit: exitPort.sendPort,
+            debugName: 'disk-walker-$i',
+          );
+        } catch (_) {
+          exitPort.close();
+          rethrow;
+        }
+        exits.add(exitPort.first);
       }
       await done.future;
       if (tree.flagsOf(0) & ScanTree.flagVanished != 0) {
@@ -205,11 +203,9 @@ class _Coordinator {
       for (final worker in _workers.values) {
         worker.send(null);
       }
-      isClosing = true;
-      if (exited < spawned) await allExited.future;
+      await Future.wait(exits);
       _inbox.close();
       _errors.close();
-      _exits.close();
     }
   }
 
@@ -278,22 +274,12 @@ class _Coordinator {
     }
     _dirs += batch.listedIds.length;
     for (final shared in batch.shared) {
-      tree.addShared(
-        SharedFiles(
-          dir: _rowOf(shared.dir),
-          path: shared.path,
-          files: shared.files,
-          keys: shared.keys,
-          positions: shared.positions,
-        ),
-      );
+      tree.addShared(shared..dir = _rowOf(shared.dir));
     }
     tree.unreadableDirs += batch.unreadablePaths.length;
-    if (tree.unreadableSamples.length < 5) {
-      tree.unreadableSamples.addAll(
-        batch.unreadablePaths.take(5 - tree.unreadableSamples.length),
-      );
-    }
+    tree.unreadableSamples.addAll(
+      batch.unreadablePaths.take(5 - tree.unreadableSamples.length),
+    );
     for (final link in batch.links) {
       _follow(_rowOf(link.parent), link.path, link.name);
     }
