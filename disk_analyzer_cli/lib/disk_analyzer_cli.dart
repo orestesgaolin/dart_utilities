@@ -12,7 +12,7 @@ export 'src/display/tree_renderer.dart';
 export 'src/display/tui_app.dart';
 export 'src/scanner/cached_scan.dart';
 export 'src/scanner/disk_scanner.dart';
-export 'src/scanner/scan_tree.dart' show ScanTree, ShareKey;
+export 'src/scanner/scan_tree.dart' show ScanTree, ShareKey, Usage;
 export 'src/scanner/volume_usage.dart';
 export 'src/storage/database.dart';
 export 'src/storage/models.dart';

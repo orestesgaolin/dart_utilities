@@ -112,7 +112,7 @@ class WalkBatch extends WalkMessage {
   final packedFiles = <Uint8List?>[];
 
   final shared = <SharedFiles>[];
-  final unreadablePaths = <String>[];
+  final unreadable = <({int dir, String path})>[];
   final links = <({int parent, String path, String name})>[];
   String lastPath = '';
 
@@ -214,7 +214,7 @@ class _Walker {
           FileSystemEntityType.notFound;
       if (exists) {
         flags = ScanTree.flagUnreadable;
-        _batch.unreadablePaths.add(task.path);
+        _batch.unreadable.add((dir: task.id, path: task.path));
       } else {
         // Deleted while it was being read: its files are gone as well.
         flags = ScanTree.flagVanished;

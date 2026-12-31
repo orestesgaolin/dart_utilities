@@ -262,9 +262,11 @@ class _Coordinator {
       tree
         ..addUsage(
           row,
-          size: batch.listedSizes[i],
-          files: batch.listedFiles[i],
-          dirs: batch.listedDirs[i],
+          Usage(
+            size: batch.listedSizes[i],
+            files: batch.listedFiles[i],
+            dirs: batch.listedDirs[i],
+          ),
         )
         ..addFlags(row, batch.listedFlags[i]);
       final packed = batch.packedFiles[i];
@@ -276,10 +278,10 @@ class _Coordinator {
     for (final shared in batch.shared) {
       tree.addShared(shared..dir = _rowOf(shared.dir));
     }
-    tree.unreadableDirs += batch.unreadablePaths.length;
-    tree.unreadableSamples.addAll(
-      batch.unreadablePaths.take(5 - tree.unreadableSamples.length),
-    );
+    for (final (:dir, :path) in batch.unreadable) {
+      tree.addUsage(_rowOf(dir), const Usage(unreadableDirs: 1));
+      if (tree.unreadableSamples.length < 5) tree.unreadableSamples.add(path);
+    }
     for (final link in batch.links) {
       _follow(_rowOf(link.parent), link.path, link.name);
     }

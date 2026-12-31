@@ -19,7 +19,7 @@ import 'models.dart';
 /// parent, so listing a folder is a single range read and no index is needed.
 /// Paths are never stored: they follow from walking down from the scan root.
 class DiskDatabase {
-  static const _schemaVersion = 3;
+  static const _schemaVersion = 4;
 
   final Database _db;
   final String dbPath;
@@ -86,9 +86,6 @@ class DiskDatabase {
         scanned_at TEXT NOT NULL,
         is_partial INTEGER NOT NULL,
         next_dir_id INTEGER NOT NULL,
-        duplicate_files INTEGER NOT NULL,
-        duplicate_bytes INTEGER NOT NULL,
-        unreadable_dirs INTEGER NOT NULL,
         volume_used INTEGER,
         other_volumes TEXT,
         snapshots INTEGER
@@ -103,6 +100,9 @@ class DiskDatabase {
         size INTEGER NOT NULL,
         file_count INTEGER NOT NULL,
         dir_count INTEGER NOT NULL,
+        duplicate_files INTEGER NOT NULL,
+        duplicate_bytes INTEGER NOT NULL,
+        unreadable_dirs INTEGER NOT NULL,
         flags INTEGER NOT NULL,
         files BLOB,
         PRIMARY KEY (scan_id, parent_id, id)
@@ -123,7 +123,7 @@ class DiskDatabase {
   // Scans
 
   static const _selectScans = '''
-    SELECT s.*, d.size, d.file_count, d.dir_count
+    SELECT s.*, $_usageColumns
     FROM scans s JOIN dirs d ON d.scan_id = s.id AND d.parent_id = 0
   ''';
 
@@ -183,16 +183,12 @@ class DiskDatabase {
       final replaced = getLatestScan(tree.rootPath);
       if (replaced != null) _deleteScanRows(replaced.id);
       _db.execute(
-        'INSERT INTO scans (root_path, scanned_at, is_partial, next_dir_id, '
-        'duplicate_files, duplicate_bytes, unreadable_dirs) '
-        'VALUES (?, ?, ?, 1, ?, ?, ?)',
+        'INSERT INTO scans (root_path, scanned_at, is_partial, next_dir_id) '
+        'VALUES (?, ?, ?, 1)',
         [
           tree.rootPath,
           DateTime.now().toIso8601String(),
           tree.isPartial ? 1 : 0,
-          tree.duplicateFiles,
-          tree.duplicateBytes,
-          tree.unreadableDirs,
         ],
       );
       final scanId = _db.lastInsertRowId;
@@ -224,7 +220,7 @@ class DiskDatabase {
   }
 
   /// Replaces the directory [tree] was scanned from within an existing scan,
-  /// and updates the sizes of all directories above it.
+  /// and updates the usage of all directories above it.
   ///
   /// The parent of the directory has to be part of the scan. Use
   /// [attachPointFor] to find out what can be replaced.
@@ -240,13 +236,9 @@ class DiskDatabase {
       tree.finish(isOwnedElsewhere: (key) => _ownerOf(scanId, key) != null);
 
       _insertTree(scanId, tree, parentId: parents.last.id, name: name);
-      _addToAll(
-        scanId,
-        parents,
-        size: tree.totalSize - (old?.size ?? 0),
-        files: tree.fileCount - (old?.fileCount ?? 0),
-        dirs: tree.dirCount - (old?.dirCount ?? 0) + (old == null ? 1 : 0),
-      );
+      // A folder does not count itself, so a new one adds one more.
+      final before = old?.usage ?? const Usage(dirs: -1);
+      _addToAll(scanId, parents, tree.usageOf(0) - before);
       _db.execute(
         'UPDATE scans SET scanned_at = ?, is_partial = is_partial OR ? '
         'WHERE id = ?',
@@ -283,8 +275,8 @@ class DiskDatabase {
                 .first['next_dir_id']
             as int;
     final insert = _db.prepare(
-      'INSERT INTO dirs (scan_id, parent_id, id, name, size, file_count, '
-      'dir_count, flags, files) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO dirs (scan_id, $_dirColumns, files) '
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     );
     for (final dir in tree.rowsByParent) {
       insert.execute([
@@ -292,10 +284,8 @@ class DiskDatabase {
         dir == 0 ? parentId : firstId + tree.parentOf(dir),
         firstId + dir,
         dir == 0 ? name : tree.names[dir],
-        tree.sizeOf(dir),
-        tree.fileCountOf(dir),
-        tree.dirCountOf(dir),
         tree.flagsOf(dir),
+        ...tree.usageOf(dir).values,
         tree.packedFiles[dir],
       ]);
     }
@@ -373,7 +363,7 @@ class DiskDatabase {
   /// Compares a stored directory with what is on the disk right now.
   ///
   /// Files that were added, changed or deleted and folders that were deleted
-  /// are updated along with the sizes of all directories above. Folders the
+  /// are updated along with the usage of all directories above. Folders the
   /// scan does not know are only returned, since their size takes a scan.
   DirectoryChanges refreshDirectory(int scanId, String path) {
     final files = <({String name, int size, int device, int shareId})>[];
@@ -424,20 +414,18 @@ class DiskDatabase {
     }
     final changes = DirectoryChanges(unknownFolders: folders);
 
-    final (:current, :owned, :hasNewOwned) = _settle(scanId, dir.id, files);
-    var size = overhead;
-    var fileCount = current.length;
-    var dirCount = keptFolders.length;
-    for (final file in current) {
-      size += file.size;
-    }
+    final (:current, usage: fileUsage, :owned, :hasNewOwned) = _settle(
+      scanId,
+      dir.id,
+      files,
+    );
+    var usage = fileUsage + Usage(size: overhead, dirs: keptFolders.length);
     for (final folder in keptFolders) {
-      size += folder.size;
-      fileCount += folder.fileCount;
-      dirCount += folder.dirCount;
+      usage += folder.usage;
     }
+    final difference = usage - dir.usage;
     if (deletedFolders.isEmpty &&
-        size == dir.size &&
+        difference.isZero &&
         !hasNewOwned &&
         _sameFiles(FileListBuilder.unpack(_filesOf(scanId, dir)), current)) {
       return changes;
@@ -452,20 +440,20 @@ class DiskDatabase {
             [scanId, dir.id],
           )
           ..execute(
-            'UPDATE dirs SET files = ? '
+            'UPDATE dirs SET files = ?, flags = ? '
             'WHERE scan_id = ? AND parent_id = ? AND id = ?',
-            [FileListBuilder.pack(current), scanId, dir.parentId, dir.id],
+            [
+              FileListBuilder.pack(current),
+              dir.flags & ~ScanTree.flagUnreadable,
+              scanId,
+              dir.parentId,
+              dir.id,
+            ],
           );
         for (final key in owned) {
           _setOwner(scanId, key, dir.id);
         }
-        _addToAll(
-          scanId,
-          chain,
-          size: size - dir.size,
-          files: fileCount - dir.fileCount,
-          dirs: dirCount - dir.dirCount,
-        );
+        _addToAll(scanId, chain, difference);
       });
     } on SqliteException catch (error) {
       // While another process is writing, leave it to the next refresh.
@@ -476,12 +464,19 @@ class DiskDatabase {
 
   /// Decides which of the [files] in directory [dirId] add to its size, and
   /// which shared data that directory is charged for.
-  ({List<PackedFile> current, Set<ShareKey> owned, bool hasNewOwned}) _settle(
+  ({
+    List<PackedFile> current,
+    Usage usage,
+    Set<ShareKey> owned,
+    bool hasNewOwned,
+  })
+  _settle(
     int scanId,
     int dirId,
     List<({String name, int size, int device, int shareId})> files,
   ) {
     final current = <PackedFile>[];
+    var usage = const Usage();
     final owned = <ShareKey>{};
     var hasNewOwned = false;
     for (final file in files) {
@@ -497,8 +492,16 @@ class DiskDatabase {
         size: isDuplicate ? 0 : file.size,
         isDuplicate: isDuplicate,
       ));
+      usage += isDuplicate
+          ? Usage(files: 1, duplicateFiles: 1, duplicateBytes: file.size)
+          : Usage(files: 1, size: file.size);
     }
-    return (current: current, owned: owned, hasNewOwned: hasNewOwned);
+    return (
+      current: current,
+      usage: usage,
+      owned: owned,
+      hasNewOwned: hasNewOwned,
+    );
   }
 
   /// The directory that is charged for data that may have several names.
@@ -578,8 +581,12 @@ class DiskDatabase {
 
   // Rows
 
-  static const _dirColumns =
-      'parent_id, id, name, size, file_count, dir_count, flags';
+  /// The columns of [Usage.values].
+  static const _usageColumns =
+      'size, file_count, dir_count, '
+      'duplicate_files, duplicate_bytes, unreadable_dirs';
+
+  static const _dirColumns = 'parent_id, id, name, flags, $_usageColumns';
 
   /// The rows from the scan root down to the directory [path].
   List<_DirRow>? _resolve(int scanId, String path) {
@@ -619,19 +626,15 @@ class DiskDatabase {
           ).first['files']
           as Uint8List?;
 
-  void _addToAll(
-    int scanId,
-    List<_DirRow> chain, {
-    required int size,
-    required int files,
-    required int dirs,
-  }) {
+  void _addToAll(int scanId, List<_DirRow> chain, Usage difference) {
     for (final dir in chain) {
       _db.execute(
         'UPDATE dirs SET size = size + ?, file_count = file_count + ?, '
-        'dir_count = dir_count + ? '
+        'dir_count = dir_count + ?, duplicate_files = duplicate_files + ?, '
+        'duplicate_bytes = duplicate_bytes + ?, '
+        'unreadable_dirs = unreadable_dirs + ? '
         'WHERE scan_id = ? AND parent_id = ? AND id = ?',
-        [size, files, dirs, scanId, dir.parentId, dir.id],
+        [...difference.values, scanId, dir.parentId, dir.id],
       );
     }
   }
@@ -667,19 +670,22 @@ class _DirRow {
   final int parentId;
   final int id;
   final String name;
-  final int size;
-  final int fileCount;
-  final int dirCount;
   final int flags;
+  final Usage usage;
 
   _DirRow(Row row)
     : parentId = row['parent_id'] as int,
       id = row['id'] as int,
       name = row['name'] as String,
-      size = row['size'] as int,
-      fileCount = row['file_count'] as int,
-      dirCount = row['dir_count'] as int,
-      flags = row['flags'] as int;
+      flags = row['flags'] as int,
+      usage = Usage(
+        size: row['size'] as int,
+        files: row['file_count'] as int,
+        dirs: row['dir_count'] as int,
+        duplicateFiles: row['duplicate_files'] as int,
+        duplicateBytes: row['duplicate_bytes'] as int,
+        unreadableDirs: row['unreadable_dirs'] as int,
+      );
 
   bool get isCollapsed => flags & ScanTree.flagCollapsed != 0;
   bool get isFollowedLink => flags & ScanTree.flagFollowedLink != 0;
@@ -687,10 +693,10 @@ class _DirRow {
   FileEntry toEntry(String path) => FileEntry(
     path: path,
     isDirectory: true,
-    size: size,
+    size: usage.size,
     isUnreadable: flags & ScanTree.flagUnreadable != 0,
     isCollapsed: isCollapsed,
-    fileCount: fileCount,
-    dirCount: dirCount,
+    fileCount: usage.files,
+    dirCount: usage.dirs,
   );
 }

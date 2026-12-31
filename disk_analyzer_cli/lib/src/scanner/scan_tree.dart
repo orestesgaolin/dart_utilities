@@ -5,6 +5,59 @@ import '../storage/file_list.dart';
 /// Identifies file data that several directory entries may point at.
 typedef ShareKey = ({int device, int id});
 
+/// What a directory adds up to, including everything below it.
+class Usage {
+  final int size;
+  final int files;
+  final int dirs;
+
+  /// Files that were found but not counted again, and what they would have
+  /// added to [size].
+  final int duplicateFiles;
+  final int duplicateBytes;
+
+  final int unreadableDirs;
+
+  const Usage({
+    this.size = 0,
+    this.files = 0,
+    this.dirs = 0,
+    this.duplicateFiles = 0,
+    this.duplicateBytes = 0,
+    this.unreadableDirs = 0,
+  });
+
+  /// In the order of the constructor's parameters.
+  List<int> get values => [
+    size,
+    files,
+    dirs,
+    duplicateFiles,
+    duplicateBytes,
+    unreadableDirs,
+  ];
+
+  bool get isZero => values.every((value) => value == 0);
+
+  Usage operator +(Usage other) => Usage(
+    size: size + other.size,
+    files: files + other.files,
+    dirs: dirs + other.dirs,
+    duplicateFiles: duplicateFiles + other.duplicateFiles,
+    duplicateBytes: duplicateBytes + other.duplicateBytes,
+    unreadableDirs: unreadableDirs + other.unreadableDirs,
+  );
+
+  Usage operator -(Usage other) => Usage(
+    size: size - other.size,
+    files: files - other.files,
+    dirs: dirs - other.dirs,
+    duplicateFiles: duplicateFiles - other.duplicateFiles,
+    duplicateBytes: duplicateBytes - other.duplicateBytes,
+    unreadableDirs: unreadableDirs - other.unreadableDirs,
+  );
+}
+
 /// The files of one directory whose data is shared with other files.
 class SharedFiles {
   int dir;
@@ -54,18 +107,15 @@ class ScanTree {
   final _sizes = IntColumn();
   final _fileCounts = IntColumn();
   final _dirCounts = IntColumn();
+  final _duplicateFiles = IntColumn();
+  final _duplicateBytes = IntColumn();
+  final _unreadableDirs = IntColumn();
   final _flags = IntColumn();
   final _shared = <SharedFiles>[];
 
   /// The directory that is charged for data that may have several names.
   final shareOwners = <ShareKey, int>{};
 
-  /// Files that were found but not counted again, and what they would have
-  /// added to the total.
-  int duplicateFiles = 0;
-  int duplicateBytes = 0;
-
-  int unreadableDirs = 0;
   final unreadableSamples = <String>[];
 
   /// True when the scan was stopped before it saw everything.
@@ -79,14 +129,20 @@ class ScanTree {
 
   int get length => names.length;
   int parentOf(int dir) => _parents[dir];
-  int sizeOf(int dir) => _sizes[dir];
-  int fileCountOf(int dir) => _fileCounts[dir];
-  int dirCountOf(int dir) => _dirCounts[dir];
   int flagsOf(int dir) => _flags[dir];
+  Usage usageOf(int dir) => Usage(
+    size: _sizes[dir],
+    files: _fileCounts[dir],
+    dirs: _dirCounts[dir],
+    duplicateFiles: _duplicateFiles[dir],
+    duplicateBytes: _duplicateBytes[dir],
+    unreadableDirs: _unreadableDirs[dir],
+  );
 
   int get totalSize => _sizes[0];
   int get fileCount => _fileCounts[0];
   int get dirCount => _dirCounts[0];
+  int get unreadableDirs => _unreadableDirs[0];
 
   int addDirectory({required int parent, required String name, int flags = 0}) {
     names.add(name);
@@ -95,33 +151,34 @@ class ScanTree {
     _sizes.add(0);
     _fileCounts.add(0);
     _dirCounts.add(0);
+    _duplicateFiles.add(0);
+    _duplicateBytes.add(0);
+    _unreadableDirs.add(0);
     _flags.add(flags);
     return names.length - 1;
   }
 
-  void addUsage(
-    int dir, {
-    required int size,
-    required int files,
-    required int dirs,
-  }) {
-    _sizes[dir] += size;
-    _fileCounts[dir] += files;
-    _dirCounts[dir] += dirs;
+  void addUsage(int dir, Usage usage) {
+    _sizes[dir] += usage.size;
+    _fileCounts[dir] += usage.files;
+    _dirCounts[dir] += usage.dirs;
+    _duplicateFiles[dir] += usage.duplicateFiles;
+    _duplicateBytes[dir] += usage.duplicateBytes;
+    _unreadableDirs[dir] += usage.unreadableDirs;
   }
 
   void addFlags(int dir, int flags) => _flags[dir] |= flags;
 
   void addShared(SharedFiles files) => _shared.add(files);
 
-  /// Settles which directory pays for shared data, then rolls sizes up.
+  /// Settles which directory pays for shared data, then rolls usage up.
   ///
   /// The first path in alphabetical order is charged, so that repeated scans
   /// agree although directories are visited in a different order every time.
   /// [isOwnedElsewhere] reports data that is already charged to a directory
   /// outside of this tree.
   void finish({bool Function(ShareKey key)? isOwnedElsewhere}) {
-    if (_isFinished) throw StateError('The sizes are rolled up already');
+    if (_isFinished) throw StateError('The usage is rolled up already');
     _isFinished = true;
     for (var dir = 1; dir < length; dir++) {
       _flags[dir] |= _flags[_parents[dir]] & flagVanished;
@@ -129,10 +186,7 @@ class ScanTree {
     _settleShared(isOwnedElsewhere ?? (_) => false);
     for (var dir = length - 1; dir > 0; dir--) {
       if (_flags[dir] & flagVanished != 0) continue;
-      final parent = _parents[dir];
-      _sizes[parent] += _sizes[dir];
-      _fileCounts[parent] += _fileCounts[dir];
-      _dirCounts[parent] += _dirCounts[dir] + 1;
+      addUsage(_parents[dir], usageOf(dir) + const Usage(dirs: 1));
     }
   }
 
@@ -146,12 +200,14 @@ class ScanTree {
         final key = shared.keyAt(i);
         if (!shareOwners.containsKey(key) && !isOwnedElsewhere(key)) {
           shareOwners[key] = shared.dir;
-          _sizes[shared.dir] += shared.sizeAt(i);
+          addUsage(shared.dir, Usage(size: shared.sizeAt(i)));
           continue;
         }
         duplicates.add(shared.positions[i]);
-        duplicateFiles++;
-        duplicateBytes += shared.sizeAt(i);
+        addUsage(
+          shared.dir,
+          Usage(duplicateFiles: 1, duplicateBytes: shared.sizeAt(i)),
+        );
       }
 
       final files = shared.files;

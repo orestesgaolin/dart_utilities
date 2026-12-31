@@ -3,7 +3,7 @@
 **Performance**
 
 - scan 4 to 6 times faster: folders are read in parallel, and on macOS with bulk system calls (`getattrlistbulk`). A whole disk with 7 million entries went from 160 to 27 seconds.
-- shrink the cache to about a thirtieth, from 3.5 GB to 112 MB for the same disk: one row per folder with a packed list of its files, instead of several copies of the full path per file.
+- shrink the cache to about a thirtieth, from 3.5 GB to 115 MB for the same disk: one row per folder with a packed list of its files, instead of several copies of the full path per file.
 - remove older scans that a new scan covers.
 - scan several folders in the TUI without a pause of two seconds after each.
 - scans need more memory than before: about 850 MB instead of 125 MB for the same disk.

@@ -83,6 +83,55 @@ void main() {
     expect(disk.stored.totalSize, disk.du(''));
   });
 
+  test('the number of duplicates follows rescans and deletions', () async {
+    disk
+      ..write('a/data.bin', 1 << 20)
+      ..write('b/nested/other.bin', 10)
+      ..hardLink('a/data.bin', 'b/one.bin')
+      ..hardLink('a/data.bin', 'b/nested/two.bin');
+    void expectDuplicates(int count) {
+      expect(disk.stored.duplicateFiles, count);
+      expect(disk.stored.duplicateBytes, count << 20);
+    }
+
+    await disk.scan();
+    expectDuplicates(2);
+
+    File(disk.path('b/nested/two.bin')).deleteSync();
+    await disk.scan(relative: 'b/nested');
+    expectDuplicates(1);
+
+    disk.hardLink('a/data.bin', 'b/three.bin');
+    refresh('b');
+    expectDuplicates(2);
+
+    Directory(disk.path('b')).deleteSync(recursive: true);
+    refresh('');
+    expectDuplicates(0);
+  });
+
+  test('folders that became readable are no longer reported', () async {
+    disk
+      ..write('scanned/data.bin', 10000)
+      ..write('node_modules/x/index.js', 10000)
+      ..write('opened/keep.bin', 10000);
+    Directory(disk.path('opened/empty')).createSync();
+    const locked = ['scanned', 'node_modules/x', 'opened/empty'];
+    disk.run('chmod', ['000', ...locked]);
+    await disk.scan(collapsed: ['node_modules']);
+    expect(disk.stored.unreadableDirs, 3);
+
+    disk.run('chmod', ['755', ...locked]);
+    await disk.scan(relative: 'scanned');
+    expect(disk.stored.unreadableDirs, 2);
+    await disk.scan(relative: 'node_modules', collapsed: ['node_modules']);
+    expect(disk.stored.unreadableDirs, 1);
+    refresh('opened/empty');
+    expect(disk.stored.unreadableDirs, 0);
+    expect(disk.entry('opened/empty').isUnreadable, isFalse);
+    disk.expectMatchesDisk();
+  });
+
   test('a link created after the scan is counted once', () async {
     disk
       ..write('a/data.bin', 1 << 20)

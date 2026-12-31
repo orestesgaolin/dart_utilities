@@ -178,6 +178,6 @@ on interpreting warm-cache results.
 
 ## Data Location
 
-The scan cache is stored at `~/.disk_cleaner/cache.db`. It takes about 16 bytes per file or folder: 112 MB for a disk with 7 million entries. A new scan replaces the older scans it covers.
+The scan cache is stored at `~/.disk_cleaner/cache.db`. It takes about 17 bytes per file or folder: 115 MB for a disk with 7 million entries. A new scan replaces the older scans it covers.
 
 Version 2 cannot read caches of earlier versions. It deletes them the first time it runs, which frees their disk space, and you have to scan again.
