@@ -76,7 +76,6 @@ Future<void> main(List<String> arguments) async {
           profile: profile,
           fixturePath: fixturePath,
           iteration: iteration,
-          batchSize: config.batchSize,
           scratchRoot: config.scratchRoot,
         ),
       );
@@ -87,7 +86,6 @@ Future<void> main(List<String> arguments) async {
             profile: profile,
             fixturePath: fixturePath,
             iteration: iteration,
-            batchSize: config.batchSize,
             scratchRoot: config.scratchRoot,
           ),
         );
@@ -188,11 +186,6 @@ ArgParser _buildParser() {
       'output',
       help: 'JSON report path. Defaults to benchmark/results/<timestamp>.json.',
     )
-    ..addOption(
-      'batch-size',
-      defaultsTo: '5000',
-      help: 'SQLite insert batch size for app-sqlite and CLI runs.',
-    )
     ..addFlag(
       'include-cli',
       defaultsTo: true,
@@ -218,7 +211,6 @@ class _BenchmarkConfig {
   final String scratchRoot;
   final bool recreateFixtures;
   final String? outputPath;
-  final int batchSize;
   final bool includeCli;
   final bool skipNcdu;
   final List<int> ncduThreads;
@@ -231,7 +223,6 @@ class _BenchmarkConfig {
     required this.scratchRoot,
     required this.recreateFixtures,
     required this.outputPath,
-    required this.batchSize,
     required this.includeCli,
     required this.skipNcdu,
     required this.ncduThreads,
@@ -258,7 +249,6 @@ class _BenchmarkConfig {
     if (selectedProfiles.isEmpty && paths.isEmpty) {
       throw FormatException('Select at least one --profiles value or --paths.');
     }
-    final batchSize = _positiveInt(args.option('batch-size')!, 'batch-size');
     final ncduThreads = _parseCsv(args.option('ncdu-threads')!)
         .map((value) => _positiveInt(value, 'ncdu-threads'))
         .toList(growable: false);
@@ -271,7 +261,6 @@ class _BenchmarkConfig {
       scratchRoot: args.option('scratch-root')!,
       recreateFixtures: args.flag('recreate-fixtures'),
       outputPath: args.option('output'),
-      batchSize: batchSize,
       includeCli: args.flag('include-cli'),
       skipNcdu: args.flag('skip-ncdu'),
       ncduThreads: ncduThreads.isEmpty ? _defaultThreads : ncduThreads,
@@ -285,7 +274,6 @@ class _BenchmarkConfig {
     'fixtureRoot': fixtureRoot,
     'scratchRoot': scratchRoot,
     'recreateFixtures': recreateFixtures,
-    'batchSize': batchSize,
     'includeCli': includeCli,
     'skipNcdu': skipNcdu,
     'ncduThreads': ncduThreads,
@@ -367,7 +355,7 @@ class _BenchmarkResult {
   final int? totalSize;
   final int? fileCount;
   final int? dirCount;
-  final int? entriesWritten;
+  final int? cacheBytes;
   final String stdoutTail;
   final String stderrTail;
 
@@ -383,7 +371,7 @@ class _BenchmarkResult {
     required this.totalSize,
     required this.fileCount,
     required this.dirCount,
-    required this.entriesWritten,
+    required this.cacheBytes,
     required this.stdoutTail,
     required this.stderrTail,
   });
@@ -406,7 +394,7 @@ class _BenchmarkResult {
       totalSize: null,
       fileCount: null,
       dirCount: null,
-      entriesWritten: null,
+      cacheBytes: null,
       stdoutTail: '',
       stderrTail: '',
     );
@@ -424,7 +412,7 @@ class _BenchmarkResult {
     'totalSize': totalSize,
     'fileCount': fileCount,
     'dirCount': dirCount,
-    'entriesWritten': entriesWritten,
+    'cacheBytes': cacheBytes,
     'stdoutTail': stdoutTail,
     'stderrTail': stderrTail,
   };
@@ -516,10 +504,10 @@ Future<_BenchmarkResult> _runScannerOnly({
   required String fixturePath,
   required int iteration,
 }) async {
-  var entries = 0;
-  final scanner = DiskScanner(collapsedDirs: const []);
+  final scanner = DiskScanner();
   final stopwatch = Stopwatch()..start();
-  final result = await scanner.scan(fixturePath, onEntry: (_) => entries++);
+  final tree = await scanner.scan(fixturePath);
+  tree.finish();
   stopwatch.stop();
 
   _printRun(
@@ -538,12 +526,12 @@ Future<_BenchmarkResult> _runScannerOnly({
     skipped: false,
     skipReason: null,
     command: 'DiskScanner.scan',
-    totalSize: result.totalSize,
-    fileCount: result.fileCount,
-    dirCount: result.dirCount,
-    entriesWritten: entries,
+    totalSize: tree.totalSize,
+    fileCount: tree.fileCount,
+    dirCount: tree.dirCount,
+    cacheBytes: null,
     stdoutTail: '',
-    stderrTail: result.errors.take(10).join('\n'),
+    stderrTail: tree.unreadableSamples.join('\n'),
   );
 }
 
@@ -551,37 +539,17 @@ Future<_BenchmarkResult> _runSqliteScan({
   required String profile,
   required String fixturePath,
   required int iteration,
-  required int batchSize,
   required String scratchRoot,
 }) async {
   final tempDir = _createScratchDir(scratchRoot, 'db');
-  DiskDatabase? db;
+  final dbPath = p.join(tempDir.path, 'cache.db');
   final stopwatch = Stopwatch()..start();
   try {
-    db = DiskDatabase.open(p.join(tempDir.path, 'cache.db'));
-    final scanId = db.createScan(rootPath: fixturePath);
-    final writer = db.batchWriter(scanId, batchSize: batchSize);
-    writer.add(
-      FileEntry(
-        path: fixturePath,
-        isDirectory: true,
-        size: 0,
-        depth: 0,
-        parentPath: null,
-      ),
-    );
-
-    final scanner = DiskScanner(collapsedDirs: const []);
-    final result = await scanner.scan(fixturePath, onEntry: writer.add);
-    writer.dispose();
-    db.updateEntrySize(scanId, fixturePath, result.totalSize);
-    db.updateScan(
-      scanId: scanId,
-      totalSize: result.totalSize,
-      fileCount: result.fileCount,
-      dirCount: result.dirCount,
-      status: result.timedOut ? 'interrupted' : 'complete',
-    );
+    final db = DiskDatabase.open(dbPath);
+    final tree = await DiskScanner().scan(fixturePath);
+    db.saveScan(tree);
+    // Closing moves the write-ahead log into the database file.
+    db.close();
     stopwatch.stop();
 
     _printRun(
@@ -599,17 +567,15 @@ Future<_BenchmarkResult> _runSqliteScan({
       exitCode: 0,
       skipped: false,
       skipReason: null,
-      command:
-          'DiskScanner.scan + DiskDatabase.batchWriter(batchSize: $batchSize)',
-      totalSize: result.totalSize,
-      fileCount: result.fileCount,
-      dirCount: result.dirCount,
-      entriesWritten: writer.totalWritten,
+      command: 'DiskScanner.scan + DiskDatabase.saveScan',
+      totalSize: tree.totalSize,
+      fileCount: tree.fileCount,
+      dirCount: tree.dirCount,
+      cacheBytes: File(dbPath).lengthSync(),
       stdoutTail: '',
-      stderrTail: result.errors.take(10).join('\n'),
+      stderrTail: tree.unreadableSamples.join('\n'),
     );
   } finally {
-    db?.close();
     if (tempDir.existsSync()) {
       tempDir.deleteSync(recursive: true);
     }
@@ -620,7 +586,6 @@ Future<_BenchmarkResult> _runCliScan({
   required String profile,
   required String fixturePath,
   required int iteration,
-  required int batchSize,
   required String scratchRoot,
 }) async {
   final home = _createScratchDir(scratchRoot, 'home');
@@ -629,8 +594,6 @@ Future<_BenchmarkResult> _runCliScan({
     'bin/disk_analyzer_cli.dart',
     'scan',
     fixturePath,
-    '--batch-size',
-    '$batchSize',
   ];
   try {
     final result = await _timedProcess(
@@ -639,6 +602,7 @@ Future<_BenchmarkResult> _runCliScan({
       environment: {...Platform.environment, 'HOME': home.path},
     );
     final parsed = _parseCliSummary(result.stdoutText);
+    final cache = File(p.join(home.path, '.disk_cleaner', 'cache.db'));
     _printRun(
       profile,
       'cli-dart-run',
@@ -658,7 +622,7 @@ Future<_BenchmarkResult> _runCliScan({
       totalSize: null,
       fileCount: parsed['files'],
       dirCount: parsed['directories'],
-      entriesWritten: parsed['dbWrites'],
+      cacheBytes: cache.existsSync() ? cache.lengthSync() : null,
       stdoutTail: _tail(result.stdoutText),
       stderrTail: _tail(result.stderrText),
     );
@@ -702,7 +666,7 @@ Future<_BenchmarkResult> _runNcdu({
     totalSize: null,
     fileCount: null,
     dirCount: null,
-    entriesWritten: null,
+    cacheBytes: null,
     stdoutTail: _tail(result.stdoutText),
     stderrTail: _tail(result.stderrText),
   );
@@ -761,7 +725,6 @@ Map<String, int> _parseCliSummary(String stdoutText) {
   return {
     'files': valueFor('Files'),
     'directories': valueFor('Directories'),
-    'dbWrites': valueFor('DB writes'),
   };
 }
 
@@ -788,7 +751,7 @@ Map<String, Object?> _summarize(List<_BenchmarkResult> results) {
           'maxMs': times.last,
           'fileCount': first.fileCount,
           'dirCount': first.dirCount,
-          'entriesWritten': first.entriesWritten,
+          'cacheBytes': first.cacheBytes,
         };
       }).toList()..sort((a, b) {
         final profileCompare = '${a['profile']}'.compareTo('${b['profile']}');
@@ -807,7 +770,7 @@ String _renderMarkdown(Map<String, Object?> report) {
     ..writeln('- Platform: ${(report['environment'] as Map)['platform']}')
     ..writeln()
     ..writeln(
-      '| Profile | Target | Runs | Median ms | Min ms | Max ms | Files | Dirs | Entries |',
+      '| Profile | Target | Runs | Median ms | Min ms | Max ms | Files | Dirs | Cache bytes |',
     )
     ..writeln('| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
 
@@ -819,7 +782,7 @@ String _renderMarkdown(Map<String, Object?> report) {
       '| ${row['profile']} | ${row['label']} | ${row['runs']} | '
       '${row['medianMs']} | ${row['minMs']} | ${row['maxMs']} | '
       '${row['fileCount'] ?? ''} | ${row['dirCount'] ?? ''} | '
-      '${row['entriesWritten'] ?? ''} |',
+      '${row['cacheBytes'] ?? ''} |',
     );
   }
 

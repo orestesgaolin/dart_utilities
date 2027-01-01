@@ -1,417 +1,325 @@
+import 'dart:async';
+import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
+import 'dart:math' as math;
 
-import '../storage/models.dart';
-import 'file_identity.dart';
-import 'native_directory_reader.dart';
+import 'package:ffi/ffi.dart';
+
+import '../paths.dart';
+import 'scan_tree.dart';
+import 'walk_worker.dart';
 
 /// Progress data reported during a scan.
 class ScanProgress {
   final String currentPath;
   final int filesScanned;
   final int dirsScanned;
+
+  /// Bytes seen so far. Files that share their data are only added at the
+  /// end, when it is known which of them were seen before.
   final int bytesScanned;
-  final int hardlinksSkipped;
 
   ScanProgress({
     required this.currentPath,
     required this.filesScanned,
     required this.dirsScanned,
     required this.bytesScanned,
-    required this.hardlinksSkipped,
   });
 }
 
-/// Callback for reporting scan progress.
 typedef ScanProgressCallback = void Function(ScanProgress progress);
 
-/// Callback for emitting scanned entries (streamed to avoid memory buildup).
-typedef EntryCallback = void Function(FileEntry entry);
-
-/// Recursively scans a directory tree and computes sizes.
+/// Scans a directory tree with several isolates and computes disk usage.
 ///
-/// Instead of accumulating entries in memory, entries are streamed via
-/// [onEntry] callback. This keeps memory bounded regardless of tree size.
-///
-/// Uses native lstat() to detect hardlinks and avoid double-counting
-/// files that share the same physical data on disk.
+/// Sizes are allocated bytes, as in `du`. Data that is reachable through more
+/// than one name (hard links, APFS clones) is counted once, symbolic links
+/// are not followed unless [followLinks] is set, and other file systems
+/// mounted below the scanned directory are left out.
 class DiskScanner {
+  /// Follow symbolic links to directories outside of the scanned directory.
+  /// Links to something inside of it are skipped: that is counted already.
   final bool followLinks;
+
+  /// Directories nested deeper than this are counted but not stored.
   final int? maxDepth;
+
   final Duration? timeout;
 
-  /// Directory names to collapse (don't recurse, just record total size).
+  /// Names of directories that are counted but not stored in detail.
   final Set<String> collapsedDirs;
 
-  bool _timedOut = false;
+  final int workers;
+
+  WalkSignals? _signals;
+  bool _isCancelled = false;
 
   DiskScanner({
     this.followLinks = false,
     this.maxDepth,
     this.timeout,
-    List<String> collapsedDirs = const [],
-  }) : collapsedDirs = collapsedDirs.toSet();
+    Iterable<String> collapsedDirs = const [],
+    int? workers,
+  }) : collapsedDirs = collapsedDirs.toSet(),
+       workers = workers ?? defaultWorkers;
 
-  bool get timedOut => _timedOut;
+  /// The kernel serializes parts of the lookup, so more isolates than this
+  /// mostly wait for each other.
+  static int get defaultWorkers => Platform.numberOfProcessors.clamp(1, 6);
 
-  /// Scan a directory, streaming entries via [onEntry].
+  /// Stops a running scan. [scan] then completes with a partial result.
+  void cancel() {
+    _isCancelled = true;
+    _signals?.cancel();
+  }
+
+  /// Scans [rootPath].
   ///
-  /// Directory sizes are the sum of all their contents.
-  /// Hardlinked files are detected via inode and only counted once.
-  /// Returns summary stats; actual entries go to [onEntry].
-  Future<ScanResult> scan(
+  /// The result still has to be completed with [ScanTree.finish].
+  Future<ScanTree> scan(
     String rootPath, {
     ScanProgressCallback? onProgress,
-    required EntryCallback onEntry,
   }) async {
     final root = Directory(rootPath);
     if (!root.existsSync()) {
       throw ArgumentError('Directory does not exist: $rootPath');
     }
+    final resolvedRoot = root.resolveSymbolicLinksSync();
 
-    final canonicalRoot = root.resolveSymbolicLinksSync();
-    var totalFiles = 0;
-    var totalDirs = 0;
-    var totalBytes = 0;
-    var hardlinksSkipped = 0;
-    final errors = <String>[];
-    var lastProgressTime = DateTime.now();
-    final startTime = DateTime.now();
-    _timedOut = false;
-
-    // Track seen (device, inode) pairs to detect hardlinks
-    final seenInodes = <FileId>{};
-    final identity = FileIdentityReader();
-    final hasNativeIdentity = identity.isAvailable;
-    final useNativeDirectoryWalk =
-        hasNativeIdentity &&
-        identity.supportsStatAt &&
-        NativeDirectoryReader.isAvailable &&
-        !followLinks;
-
-    // Track seen directory inodes to detect firmlinks/bind mounts that
-    // loop back to already-scanned directories (e.g. macOS /.nofollow).
-    final seenDirInodes = <FileId>{};
-
-    // Get the device ID of the scan root to detect cross-device mounts
-    // (e.g. /System/Volumes/Data). Directories on different devices are
-    // skipped to avoid double-counting.
-    int? rootDeviceId;
-    if (hasNativeIdentity) {
-      final rootStat = identity.stat(canonicalRoot);
-      if (rootStat != null) {
-        rootDeviceId = rootStat.id.$1;
-        seenDirInodes.add(rootStat.id);
-      }
-    }
-
-    // macOS system paths that recursively mirror / — always skip these
-    const systemMirrorPaths = {
-      '/System/Volumes/Data',
-      '/System/Volumes/Data/home',
-    };
-
-    void reportProgress(String path) {
-      if (onProgress == null) return;
-      final now = DateTime.now();
-      if (now.difference(lastProgressTime).inMilliseconds < 100) return;
-      lastProgressTime = now;
-      onProgress(
-        ScanProgress(
-          currentPath: path,
-          filesScanned: totalFiles,
-          dirsScanned: totalDirs,
-          bytesScanned: totalBytes,
-          hardlinksSkipped: hardlinksSkipped,
+    final memory = calloc<Int32>(2);
+    final signals = _signals = WalkSignals(memory);
+    if (_isCancelled) signals.cancel();
+    final timer = timeout == null ? null : Timer(timeout!, cancel);
+    try {
+      return await _Coordinator(
+        tree: ScanTree(resolvedRoot),
+        signals: signals,
+        workerCount: math.max(1, workers),
+        options: WalkOptions(
+          collapsedDirs: collapsedDirs,
+          maxDepth: maxDepth,
+          reportLinks: followLinks,
         ),
-      );
-    }
-
-    bool isTimedOut() {
-      if (timeout == null) return false;
-      if (_timedOut) return true;
-      _timedOut = DateTime.now().difference(startTime) >= timeout!;
-      return _timedOut;
-    }
-
-    /// Get the physical size of a file and check for hardlink duplicates.
-    /// Returns 0 if this is a duplicate hardlink.
-    /// Uses native stat for physical size (st_blocks * 512) when available,
-    /// falls back to Dart's statSync().size (logical size).
-    int getFileSizeFromStat(NativeStat nstat) {
-      if (nstat.nlink > 1 && !seenInodes.add(nstat.id)) {
-        hardlinksSkipped++;
-        return 0;
-      }
-      return nstat.physicalSize;
-    }
-
-    int getFileSize(String path) {
-      if (hasNativeIdentity) {
-        final nstat = identity.stat(path);
-        if (nstat != null) return getFileSizeFromStat(nstat);
-      }
-
-      // Fallback: Dart logical size
-      return File(path).statSync().size;
-    }
-
-    String childPath(String parent, String name) {
-      return parent == '/' ? '/$name' : '$parent/$name';
-    }
-
-    Future<int> walkNative(String dirPath, int depth) async {
-      if (isTimedOut()) return 0;
-      if (maxDepth != null && depth > maxDepth!) return 0;
-
-      var dirSize = 0;
-      NativeDirectory? dir;
-
-      try {
-        dir = NativeDirectoryReader.open(dirPath);
-        while (true) {
-          if (isTimedOut()) break;
-
-          final name = dir.nextName();
-          if (name == null) break;
-
-          final childDepth = depth + 1;
-          final fullPath = childPath(dirPath, name);
-
-          try {
-            final stat = identity.statAt(dir.fd, name);
-            if (stat == null) {
-              errors.add('Cannot access $fullPath');
-              continue;
-            }
-
-            if (stat.type == NativeFileType.file) {
-              final size = getFileSizeFromStat(stat);
-
-              onEntry(
-                FileEntry(
-                  path: fullPath,
-                  isDirectory: false,
-                  size: size,
-                  depth: childDepth,
-                  parentPath: dirPath,
-                ),
-              );
-              dirSize += size;
-              totalFiles++;
-              totalBytes += size;
-              reportProgress(fullPath);
-            } else if (stat.type == NativeFileType.directory) {
-              if (systemMirrorPaths.contains(fullPath)) {
-                continue;
-              }
-              if (rootDeviceId != null && stat.id.$1 != rootDeviceId) {
-                continue;
-              }
-              if (!seenDirInodes.add(stat.id)) {
-                continue;
-              }
-
-              totalDirs++;
-              reportProgress(fullPath);
-
-              if (collapsedDirs.contains(name)) {
-                final collapsedSize = await _getDirSize(fullPath, identity);
-                onEntry(
-                  FileEntry(
-                    path: fullPath,
-                    isDirectory: true,
-                    size: collapsedSize,
-                    depth: childDepth,
-                    parentPath: dirPath,
-                  ),
-                );
-                dirSize += collapsedSize;
-                totalBytes += collapsedSize;
-              } else {
-                final childSize = await walkNative(fullPath, childDepth);
-                onEntry(
-                  FileEntry(
-                    path: fullPath,
-                    isDirectory: true,
-                    size: childSize,
-                    depth: childDepth,
-                    parentPath: dirPath,
-                  ),
-                );
-                dirSize += childSize;
-              }
-            }
-          } catch (e) {
-            errors.add('Cannot access $fullPath: $e');
-          }
-        }
-      } catch (e) {
-        errors.add('Cannot list $dirPath: $e');
-      } finally {
-        dir?.close();
-      }
-
-      return dirSize;
-    }
-
-    Future<int> walk(String dirPath, int depth) async {
-      if (isTimedOut()) return 0;
-      if (maxDepth != null && depth > maxDepth!) return 0;
-
-      var dirSize = 0;
-      final dir = Directory(dirPath);
-
-      try {
-        await for (final entity in dir.list(followLinks: followLinks)) {
-          if (isTimedOut()) break;
-
-          final childDepth = depth + 1;
-
-          try {
-            if (entity is File) {
-              final size = getFileSize(entity.path);
-
-              onEntry(
-                FileEntry(
-                  path: entity.path,
-                  isDirectory: false,
-                  size: size,
-                  depth: childDepth,
-                  parentPath: dirPath,
-                ),
-              );
-              dirSize += size;
-              totalFiles++;
-              totalBytes += size;
-              reportProgress(entity.path);
-            } else if (entity is Directory) {
-              if (!followLinks && FileSystemEntity.isLinkSync(entity.path)) {
-                continue;
-              }
-              // Skip known macOS paths that mirror the root filesystem
-              if (systemMirrorPaths.contains(entity.path)) {
-                continue;
-              }
-              // Skip directories on different devices (cross-device mounts)
-              // and directories we've already seen (firmlinks like /.nofollow)
-              if (hasNativeIdentity) {
-                final dirStat = identity.stat(entity.path);
-                if (dirStat != null) {
-                  if (rootDeviceId != null && dirStat.id.$1 != rootDeviceId) {
-                    continue;
-                  }
-                  if (!seenDirInodes.add(dirStat.id)) {
-                    continue;
-                  }
-                }
-              }
-              totalDirs++;
-              reportProgress(entity.path);
-
-              // Collapsed dirs: record total size without recursing
-              final dirBaseName = entity.path.substring(
-                entity.path.lastIndexOf('/') + 1,
-              );
-              if (collapsedDirs.contains(dirBaseName)) {
-                final collapsedSize = await _getDirSize(entity.path, identity);
-                onEntry(
-                  FileEntry(
-                    path: entity.path,
-                    isDirectory: true,
-                    size: collapsedSize,
-                    depth: childDepth,
-                    parentPath: dirPath,
-                  ),
-                );
-                dirSize += collapsedSize;
-                totalBytes += collapsedSize;
-              } else {
-                final childSize = await walk(entity.path, childDepth);
-                onEntry(
-                  FileEntry(
-                    path: entity.path,
-                    isDirectory: true,
-                    size: childSize,
-                    depth: childDepth,
-                    parentPath: dirPath,
-                  ),
-                );
-                dirSize += childSize;
-              }
-            }
-          } catch (e) {
-            errors.add('Cannot access ${entity.path}: $e');
-          }
-        }
-      } catch (e) {
-        errors.add('Cannot list $dirPath: $e');
-      }
-
-      return dirSize;
-    }
-
-    try {
-      final totalSize = useNativeDirectoryWalk
-          ? await walkNative(canonicalRoot, 0)
-          : await walk(canonicalRoot, 0);
-
-      return ScanResult(
-        rootPath: canonicalRoot,
-        totalSize: totalSize,
-        fileCount: totalFiles,
-        dirCount: totalDirs,
-        errors: errors,
-        timedOut: _timedOut,
-        hardlinksSkipped: hardlinksSkipped,
-      );
+        onProgress: onProgress,
+      ).run();
     } finally {
-      identity.dispose();
+      timer?.cancel();
+      _signals = null;
+      calloc.free(memory);
     }
-  }
-
-  /// Get total physical size of a directory without recursing into it entry by entry.
-  /// Uses the native file system to compute the total allocation.
-  Future<int> _getDirSize(String dirPath, FileIdentityReader identity) async {
-    var total = 0;
-    try {
-      await for (final entity in Directory(
-        dirPath,
-      ).list(recursive: true, followLinks: false)) {
-        if (entity is File) {
-          if (identity.isAvailable) {
-            final stat = identity.stat(entity.path);
-            if (stat != null) {
-              total += stat.physicalSize;
-              continue;
-            }
-          }
-          total += entity.statSync().size;
-        }
-      }
-    } catch (_) {
-      // Permission errors etc — return what we got
-    }
-    return total;
   }
 }
 
-/// Result of a directory scan (summary only — entries streamed via callback).
-class ScanResult {
-  final String rootPath;
-  final int totalSize;
-  final int fileCount;
-  final int dirCount;
-  final List<String> errors;
-  final bool timedOut;
-  final int hardlinksSkipped;
+/// Hands out directories to the walker isolates and assembles their findings.
+class _Coordinator {
+  static const _progressEvery = Duration(milliseconds: 100);
 
-  ScanResult({
-    required this.rootPath,
-    required this.totalSize,
-    required this.fileCount,
-    required this.dirCount,
-    required this.errors,
-    this.timedOut = false,
-    this.hardlinksSkipped = 0,
+  final ScanTree tree;
+  final WalkSignals signals;
+  final int workerCount;
+  final WalkOptions options;
+  final ScanProgressCallback? onProgress;
+
+  final _inbox = ReceivePort();
+  final _errors = ReceivePort();
+  final _workers = <int, SendPort>{};
+  final _idle = <int>{};
+  final _queue = <WalkTask>[];
+
+  /// Row of every directory by worker and sequence number.
+  late final _rows = List.generate(workerCount, (_) => IntColumn());
+
+  final _followedTargets = <String>{};
+  final _sinceProgress = Stopwatch()..start();
+  int _files = 0;
+  int _dirs = 0;
+  int _bytes = 0;
+
+  _Coordinator({
+    required this.tree,
+    required this.signals,
+    required this.workerCount,
+    required this.options,
+    required this.onProgress,
   });
+
+  Future<ScanTree> run() async {
+    final done = Completer<void>();
+    final exits = <Future<void>>[];
+
+    _errors.listen((error) {
+      if (done.isCompleted) return;
+      final details = error as List<Object?>;
+      done.completeError(
+        StateError('Scan worker failed: ${details[0]}'),
+        StackTrace.fromString('${details[1]}'),
+      );
+    });
+    _inbox.listen((message) {
+      if (done.isCompleted) {
+        // Small trees are done before the last isolates have started.
+        if (message is WalkReady) message.inbox.send(null);
+        return;
+      }
+      try {
+        if (_handle(message as WalkMessage)) done.complete();
+      } catch (error, stackTrace) {
+        done.completeError(error, stackTrace);
+      }
+    });
+
+    _queue.add(WalkTask(0, tree.rootPath, 0));
+    try {
+      for (var i = 0; i < workerCount && !done.isCompleted; i++) {
+        final exitPort = ReceivePort();
+        try {
+          await Isolate.spawn(
+            walkWorkerMain,
+            WalkWorkerConfig(
+              index: i,
+              coordinator: _inbox.sendPort,
+              signalsAddress: signals.address,
+              options: options,
+            ),
+            onError: _errors.sendPort,
+            onExit: exitPort.sendPort,
+            debugName: 'disk-walker-$i',
+          );
+        } catch (_) {
+          exitPort.close();
+          rethrow;
+        }
+        exits.add(exitPort.first);
+      }
+      await done.future;
+      if (tree.flagsOf(0) & ScanTree.flagVanished != 0) {
+        throw FileSystemException('Deleted during the scan', tree.rootPath);
+      }
+      tree.isPartial = signals.isCancelled;
+      return tree;
+    } finally {
+      // The signals are freed by the caller, so nobody may read them anymore.
+      signals.cancel();
+      for (final worker in _workers.values) {
+        worker.send(null);
+      }
+      await Future.wait(exits);
+      _inbox.close();
+      _errors.close();
+    }
+  }
+
+  /// Returns true once nobody is working and nothing is left to hand out.
+  bool _handle(WalkMessage message) {
+    switch (message) {
+      case WalkReady():
+        _workers[message.worker] = message.inbox;
+        _idle.add(message.worker);
+      case WalkIdle():
+        _idle.add(message.worker);
+      case WalkSurplus():
+        _queue.addAll(message.tasks);
+      case WalkBatch():
+        _addBatch(message);
+    }
+    if (signals.isCancelled) _queue.clear();
+    _handOut();
+    return _queue.isEmpty && _idle.length == _workers.length;
+  }
+
+  void _handOut() {
+    while (_queue.isNotEmpty && _idle.isNotEmpty) {
+      final worker = _idle.first;
+      _idle.remove(worker);
+      final count = (_queue.length / (_idle.length + 1)).ceil();
+      final tasks = _queue.sublist(_queue.length - count);
+      _queue.length -= count;
+      _workers[worker]!.send(tasks);
+    }
+    signals.idleWorkers = _idle.length;
+  }
+
+  int _rowOf(int id) {
+    final worker = WalkBatch.workerOf(id);
+    // Rows created by the coordinator itself: the root and followed links.
+    if (worker < 0) return id;
+    return _rows[worker][WalkBatch.sequenceOf(id)];
+  }
+
+  void _addBatch(WalkBatch batch) {
+    final rows = _rows[batch.worker];
+    for (var i = 0; i < batch.foundNames.length; i++) {
+      rows.add(
+        tree.addDirectory(
+          parent: _rowOf(batch.foundParents[i]),
+          name: batch.foundNames[i],
+          flags: batch.foundFlags[i],
+        ),
+      );
+    }
+    for (var i = 0; i < batch.listedIds.length; i++) {
+      final row = _rowOf(batch.listedIds[i]);
+      tree
+        ..addUsage(
+          row,
+          Usage(
+            size: batch.listedSizes[i],
+            files: batch.listedFiles[i],
+            dirs: batch.listedDirs[i],
+          ),
+        )
+        ..addFlags(row, batch.listedFlags[i]);
+      final packed = batch.packedFiles[i];
+      if (packed != null) tree.packedFiles[row] = packed;
+      _files += batch.listedFiles[i];
+      _bytes += batch.listedSizes[i];
+    }
+    _dirs += batch.listedIds.length;
+    for (final shared in batch.shared) {
+      tree.addShared(shared..dir = _rowOf(shared.dir));
+    }
+    for (final (:dir, :path) in batch.unreadable) {
+      tree.addUsage(_rowOf(dir), const Usage(unreadableDirs: 1));
+      if (tree.unreadableSamples.length < 5) tree.unreadableSamples.add(path);
+    }
+    for (final link in batch.links) {
+      _follow(_rowOf(link.parent), link.path, link.name);
+    }
+
+    if (onProgress != null && _sinceProgress.elapsed >= _progressEvery) {
+      _sinceProgress.reset();
+      onProgress!(
+        ScanProgress(
+          currentPath: batch.lastPath,
+          filesScanned: _files,
+          dirsScanned: _dirs,
+          bytesScanned: _bytes,
+        ),
+      );
+    }
+  }
+
+  /// Queues the directory that a symbolic link points at, unless its content
+  /// is or will be counted under another path.
+  void _follow(int parent, String path, String name) {
+    final String target;
+    try {
+      if (!FileSystemEntity.isDirectorySync(path)) return;
+      target = Link(path).resolveSymbolicLinksSync();
+    } on FileSystemException {
+      return; // A dangling link or a cycle.
+    }
+    bool overlaps(String a, String b) => isWithin(a, b) || isWithin(b, a);
+    if (overlaps(tree.rootPath, target) ||
+        _followedTargets.any((followed) => overlaps(followed, target))) {
+      return;
+    }
+    _followedTargets.add(target);
+    final row = tree.addDirectory(
+      parent: parent,
+      name: name,
+      flags: ScanTree.flagFollowedLink,
+    );
+    _queue.add(WalkTask(row, target, 1));
+  }
 }

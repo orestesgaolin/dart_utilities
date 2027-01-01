@@ -16,7 +16,6 @@ class _TreemapRect {
   final int size;
   final bool isDirectory;
   final Color color;
-  final Color labelColor;
   // Layout coordinates (set by the layout algorithm)
   int x = 0, y = 0, w = 0, h = 0;
 
@@ -26,7 +25,6 @@ class _TreemapRect {
     required this.size,
     required this.isDirectory,
     required this.color,
-    required this.labelColor,
   });
 }
 
@@ -62,9 +60,7 @@ Color _fileColor(int folderIndex) {
   );
 }
 
-/// Builds treemap rectangles from DB entries using a single batch query.
-/// Fetches entries at depth 0 and 1 relative to [parentPath], then builds
-/// the tree in memory — avoids recursive DB round-trips.
+/// Builds rectangles for the children and grandchildren of [parentPath].
 List<_TreemapRect> _buildTreemapData({
   required DiskDatabase db,
   required int scanId,
@@ -72,15 +68,8 @@ List<_TreemapRect> _buildTreemapData({
   required int totalArea,
   required int totalSize,
 }) {
-  // Single query: get direct children + grandchildren (2 levels)
-  final allEntries = db.queryEntries(
-    scanId: scanId,
-    parentPath: parentPath,
-    sortBy: 'size',
-    descending: true,
-  );
+  final allEntries = db.queryEntries(scanId: scanId, parentPath: parentPath);
 
-  // Also fetch grandchildren for large folders — batch all at once
   final largeFolders = <String>[];
   for (final e in allEntries) {
     if (e.isDirectory && totalSize > 0) {
@@ -93,21 +82,11 @@ List<_TreemapRect> _buildTreemapData({
     if (largeFolders.length >= 30) break;
   }
 
-  // Batch-fetch children for all large folders in one go
   final childrenByParent = <String, List<FileEntry>>{};
-  if (largeFolders.isNotEmpty) {
-    // Query children for each large folder — use a single prepared statement
-    for (final folderPath in largeFolders) {
-      final children = db.queryEntries(
-        scanId: scanId,
-        parentPath: folderPath,
-        sortBy: 'size',
-        descending: true,
-        limit: 50, // Only top 50 children per folder
-      );
-      if (children.isNotEmpty) {
-        childrenByParent[folderPath] = children;
-      }
+  for (final folderPath in largeFolders) {
+    final children = db.queryEntries(scanId: scanId, parentPath: folderPath);
+    if (children.isNotEmpty) {
+      childrenByParent[folderPath] = children.take(50).toList();
     }
   }
 
@@ -147,7 +126,6 @@ List<_TreemapRect> _buildTreemapData({
             color: child.isDirectory
                 ? _folderColor(currentFolderIdx)
                 : _fileColor(currentFolderIdx),
-            labelColor: Colors.white,
           ),
         );
       }
@@ -165,7 +143,6 @@ List<_TreemapRect> _buildTreemapData({
         color: entry.isDirectory
             ? _folderColor(currentFolderIdx)
             : _fileColor(currentFolderIdx),
-        labelColor: Colors.white,
       ),
     );
   }
@@ -316,7 +293,7 @@ class TreemapView extends StatefulComponent {
 
   /// Called when user presses Enter on a directory rect.
   /// Passes the path and size of the folder to navigate into.
-  final void Function(String path, int size)? onNavigate;
+  final void Function(String path)? onNavigate;
 
   @override
   State<TreemapView> createState() => TreemapViewState();
@@ -385,22 +362,18 @@ class TreemapViewState extends State<TreemapView> {
     return false;
   }
 
-  /// If the highlighted rect is a directory, fire onNavigate. Returns true if handled.
-  bool enterHighlighted() {
-    if (_hoveredIndex < 0 || _hoveredIndex >= _rects.length) return false;
-    final rect = _rects[_hoveredIndex];
-    if (rect.isDirectory && component.onNavigate != null) {
-      component.onNavigate!(rect.path, rect.size);
-      return true;
+  /// Opens the highlighted tile if it is a directory.
+  void enterHighlighted() {
+    if (highlighted case (:final path, isDirectory: true)) {
+      component.onNavigate?.call(path);
     }
-    return false;
   }
 
   /// The currently highlighted tile, or null if nothing is highlighted.
-  ({String path, bool isDirectory, int size})? get highlighted {
+  ({String path, bool isDirectory})? get highlighted {
     if (_hoveredIndex < 0 || _hoveredIndex >= _rects.length) return null;
     final rect = _rects[_hoveredIndex];
-    return (path: rect.path, isDirectory: rect.isDirectory, size: rect.size);
+    return (path: rect.path, isDirectory: rect.isDirectory);
   }
 
   /// Force a rebuild from the database (e.g. after a re-scan changed sizes),
@@ -614,7 +587,6 @@ class TreemapViewState extends State<TreemapView> {
       }
 
       final bgColor = isHovered ? _brighten(rect.color, 0.4) : rect.color;
-      final fgColor = isHovered ? Colors.white : rect.labelColor;
       final isLabelRow = y == rect.y || (y == rect.y + 1 && rect.h >= 2);
 
       children.add(
@@ -622,7 +594,7 @@ class TreemapViewState extends State<TreemapView> {
           text,
           style: TextStyle(
             backgroundColor: bgColor,
-            color: isLabelRow ? fgColor : bgColor,
+            color: isLabelRow ? Colors.white : bgColor,
           ),
         ),
       );

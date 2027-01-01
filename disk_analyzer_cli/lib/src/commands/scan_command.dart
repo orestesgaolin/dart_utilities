@@ -4,10 +4,12 @@ import 'package:args/command_runner.dart';
 import 'package:path/path.dart' as p;
 
 import '../config.dart';
+import '../display/scan_notes.dart';
 import '../display/size_formatter.dart';
+import '../scanner/cached_scan.dart';
 import '../scanner/disk_scanner.dart';
-import '../storage/database.dart';
-import '../storage/models.dart';
+import 'open_cache.dart';
+import 'target_path.dart';
 
 /// Scans a directory and caches the results in SQLite.
 class ScanCommand extends Command<void> {
@@ -21,10 +23,16 @@ class ScanCommand extends Command<void> {
     argParser
       ..addFlag(
         'follow-links',
-        help: 'Follow symbolic links.',
+        help: 'Follow symbolic links that lead out of the scanned directory.',
         defaultsTo: false,
       )
-      ..addOption('max-depth', help: 'Maximum depth to scan.', valueHelp: 'N')
+      ..addOption(
+        'max-depth',
+        help:
+            'Store details only down to this depth. Deeper folders still '
+            'count towards the sizes.',
+        valueHelp: 'N',
+      )
       ..addOption(
         'timeout',
         help: 'Stop scanning after this duration (e.g., 5m, 1h, 30s).',
@@ -33,236 +41,146 @@ class ScanCommand extends Command<void> {
       ..addMultiOption(
         'ignore-dirs',
         help:
-            'Directory names to collapse (record size only, don\'t recurse). '
-            'Defaults to config file values (node_modules, .git).',
+            'Directory names to collapse (record size only, don\'t store '
+            'their content). Defaults to config file values '
+            '(node_modules, .git).',
         valueHelp: 'NAME',
       )
       ..addOption(
-        'batch-size',
-        help: 'Number of entries to insert per SQLite transaction.',
-        defaultsTo: '5000',
+        'jobs',
+        abbr: 'j',
+        help: 'Number of directories to read in parallel.',
+        defaultsTo: '${DiskScanner.defaultWorkers}',
         valueHelp: 'N',
       );
   }
 
   @override
   Future<void> run() async {
-    final rest = argResults!.rest;
-    final targetPath = rest.isEmpty ? Directory.current.path : rest.first;
-    final absPath = p.canonicalize(targetPath);
+    final absPath = targetPathOf(argResults!);
 
     if (!Directory(absPath).existsSync()) {
       stderr.writeln('Error: Directory does not exist: $absPath');
       return;
     }
 
-    final followLinks = argResults!.flag('follow-links');
     final maxDepthStr = argResults!.option('max-depth');
     final maxDepth = maxDepthStr != null ? int.tryParse(maxDepthStr) : null;
     final timeoutStr = argResults!.option('timeout');
     final timeout = timeoutStr != null ? _parseDuration(timeoutStr) : null;
     final ignoreDirsArg = argResults!.multiOption('ignore-dirs');
-    final batchSizeStr = argResults!.option('batch-size')!;
-    final batchSize = int.tryParse(batchSizeStr);
+    final jobs = int.tryParse(argResults!.option('jobs')!);
 
     if (timeoutStr != null && timeout == null) {
       stderr.writeln('Error: Invalid timeout format. Use e.g., 30s, 5m, 1h.');
       return;
     }
-    if (batchSize == null || batchSize <= 0) {
-      stderr.writeln('Error: --batch-size must be a positive integer.');
+    if (jobs == null || jobs <= 0) {
+      stderr.writeln('Error: --jobs must be a positive integer.');
       return;
     }
 
-    // Use CLI override or fall back to config file
-    final config = AnalyzerConfig.load();
-    final collapsedDirs = ignoreDirsArg.isNotEmpty
-        ? ignoreDirsArg
-        : config.collapsedDirs;
-
     final scanner = DiskScanner(
-      followLinks: followLinks,
+      followLinks: argResults!.flag('follow-links'),
       maxDepth: maxDepth,
       timeout: timeout,
-      collapsedDirs: collapsedDirs,
+      workers: jobs,
+      collapsedDirs: ignoreDirsArg.isNotEmpty
+          ? ignoreDirsArg
+          : AnalyzerConfig.load().collapsedDirs,
     );
 
-    final db = DiskDatabase.open();
+    final db = openCache();
 
-    // Check if we should merge into a parent scan
-    final parentScan = db.findParentScan(absPath);
-    final merging = parentScan != null;
-    int scanId;
-    int depthOffset = 0;
+    var isInterrupted = false;
+    final interrupts = ProcessSignal.sigint.watch().listen((_) {
+      // The first Ctrl+C saves what was found so far, the second one quits.
+      if (isInterrupted) exit(130);
+      isInterrupted = true;
+      scanner.cancel();
+    });
 
-    if (merging) {
-      scanId = parentScan.id;
-      // Get the depth of this subfolder within the parent scan
-      final parentDepth = db.getEntryDepth(scanId, absPath);
-      if (parentDepth != null) {
-        depthOffset = parentDepth;
-      } else {
-        // Subfolder doesn't exist in parent scan yet — calculate from path
-        final rootPath = parentScan.rootPath;
-        depthOffset = absPath.split('/').length - rootPath.split('/').length;
-      }
-      // Delete old subtree entries (we'll replace them)
-      db.deleteSubtree(scanId, absPath);
-      stdout.writeln(
-        '  📎 Merging into parent scan #$scanId (${parentScan.rootPath})',
-      );
-    } else {
-      scanId = db.createScan(rootPath: absPath);
-    }
-
-    final writer = db.batchWriter(scanId, batchSize: batchSize);
-
-    stdout.write('  🔍 Scanning $absPath ...');
-    if (timeout != null) {
-      stdout.write(' (timeout: $timeoutStr)');
-    }
-    stdout.writeln('');
-
+    final timeoutInfo = timeout != null ? ' (timeout: $timeoutStr)' : '';
+    stdout.writeln('  🔍 Scanning $absPath ...$timeoutInfo');
     final stopwatch = Stopwatch()..start();
-    var lastSaveTime = DateTime.now();
-
-    // Add root entry
-    writer.add(
-      FileEntry(
-        path: absPath,
-        isDirectory: true,
-        size: 0, // Will be updated at end
-        depth: depthOffset,
-        parentPath: merging ? p.dirname(absPath) : null,
-      ),
-    );
 
     try {
-      final result = await scanner.scan(
+      final result = await scanIntoCache(
+        db,
         absPath,
-        onEntry: (entry) {
-          // Offset depth when merging into parent scan
-          final adjusted = depthOffset > 0
-              ? FileEntry(
-                  path: entry.path,
-                  isDirectory: entry.isDirectory,
-                  size: entry.size,
-                  depth: entry.depth + depthOffset,
-                  parentPath: entry.parentPath,
-                )
-              : entry;
-          writer.add(adjusted);
-
-          // Periodically update scan totals (every 10s)
-          final now = DateTime.now();
-          if (now.difference(lastSaveTime).inSeconds >= 10) {
-            lastSaveTime = now;
-            writer.flush();
+        scanner,
+        onMerge: (parent, scannedPath) {
+          stdout.writeln(
+            '  📎 Merging into parent scan #${parent.id} (${parent.rootPath})',
+          );
+          if (scannedPath != absPath) {
+            stdout.writeln(
+              '  📎 The parent scan has no details of $scannedPath yet, '
+              'so all of it is scanned',
+            );
           }
         },
-        onProgress: (progress) {
-          final elapsed = stopwatch.elapsed;
-          final elapsedStr = _formatElapsed(elapsed);
-          final sizeStr = SizeFormatter.format(progress.bytesScanned);
-          final dir = p.basename(p.dirname(progress.currentPath));
-          final hlInfo = progress.hardlinksSkipped > 0
-              ? ', ${progress.hardlinksSkipped} hardlinks'
-              : '';
-          stdout.write(
-            '\r  🔍 Scanning [$elapsedStr] '
-            '${progress.filesScanned} files, '
-            '${progress.dirsScanned} dirs, '
-            '$sizeStr$hlInfo '
-            '· ../$dir${' ' * 20}',
-          );
-        },
+        onProgress: stdout.hasTerminal
+            ? (progress) => _printProgress(progress, stopwatch.elapsed)
+            : null,
       );
-
       stopwatch.stop();
-
-      // Flush remaining entries
-      writer.dispose();
-
-      // Update root entry size
-      db.updateEntrySize(scanId, absPath, result.totalSize);
-
-      if (merging) {
-        // Recalculate ancestor directory sizes up to the parent scan root
-        db.recalculateAncestorSizes(scanId, absPath, parentScan.rootPath);
-        // Recompute parent scan totals from entries
-        db.recomputeScanTotals(scanId);
-      } else {
-        // Mark scan as complete or interrupted
-        final status = result.timedOut ? 'interrupted' : 'complete';
-        db.updateScan(
-          scanId: scanId,
-          totalSize: result.totalSize,
-          fileCount: result.fileCount,
-          dirCount: result.dirCount,
-          status: status,
-        );
-      }
-
-      final status = result.timedOut ? 'interrupted' : 'complete';
-      if (result.timedOut) {
-        stdout.writeln(
-          '\r  ⏱️  Scan timed out after ${_formatElapsed(stopwatch.elapsed)}${' ' * 30}',
-        );
-        stdout.writeln('  Partial results have been saved.');
-      } else {
-        stdout.writeln('\r  ✅ Scan complete!${' ' * 60}');
-      }
-
-      stdout.writeln('');
-      stdout.writeln('  📊 Summary');
-      stdout.writeln('  ${'─' * 40}');
-      stdout.writeln('  Path:        $absPath');
-      stdout.writeln(
-        '  Total size:  ${SizeFormatter.format(result.totalSize)}',
-      );
-      stdout.writeln('  Files:       ${result.fileCount}');
-      stdout.writeln('  Directories: ${result.dirCount}');
-      stdout.writeln('  Time:        ${_formatElapsed(stopwatch.elapsed)}');
-      stdout.writeln('  Scan ID:     $scanId');
-      stdout.writeln('  Status:      $status');
-      stdout.writeln('  DB writes:   ${writer.totalWritten} entries');
-      if (merging) {
-        stdout.writeln('  Merged into: ${parentScan.rootPath}');
-      }
-      if (result.hardlinksSkipped > 0) {
-        stdout.writeln(
-          '  Hardlinks:   ${result.hardlinksSkipped} duplicates skipped',
-        );
-      }
-      if (result.errors.isNotEmpty) {
-        stdout.writeln('  Errors:      ${result.errors.length}');
-        for (final error in result.errors.take(5)) {
-          stderr.writeln('    ⚠️  $error');
-        }
-        if (result.errors.length > 5) {
-          stderr.writeln('    ... and ${result.errors.length - 5} more');
-        }
-      }
-      stdout.writeln('');
-    } catch (e) {
-      // On any error (including Ctrl+C via ProcessSignal), save what we have
-      writer.dispose();
-      if (!merging) {
-        db.updateScan(
-          scanId: scanId,
-          totalSize: 0,
-          fileCount: 0,
-          dirCount: 0,
-          status: 'interrupted',
-        );
-      }
-      stderr.writeln(
-        '\r  ⚠️  Scan interrupted. Partial results saved (scan #$scanId).${' ' * 20}',
-      );
-      rethrow;
+      _printSummary(result, stopwatch.elapsed);
+      if (isInterrupted) exitCode = 130;
     } finally {
+      await interrupts.cancel();
       db.close();
     }
+  }
+
+  void _printProgress(ScanProgress progress, Duration elapsed) {
+    final line =
+        '  🔍 Scanning [${_formatElapsed(elapsed)}] '
+        '${progress.filesScanned} files, '
+        '${progress.dirsScanned} dirs, '
+        '${SizeFormatter.format(progress.bytesScanned)} '
+        '· ../${p.basename(progress.currentPath)}';
+    // A line that wraps could not be overwritten by the next one.
+    final width = stdout.terminalColumns - 2;
+    final visible = line.length > width ? line.substring(0, width) : line;
+    stdout.write('\r$visible\x1b[K');
+  }
+
+  void _printSummary(CachedScan result, Duration elapsed) {
+    final tree = result.tree;
+    if (stdout.hasTerminal) stdout.write('\r\x1b[K');
+    if (tree.isPartial) {
+      stdout
+        ..writeln('  ⏱️  Scan stopped after ${_formatElapsed(elapsed)}')
+        ..writeln('  Partial results have been saved.');
+    } else {
+      stdout.writeln('  ✅ Scan complete!');
+    }
+
+    stdout
+      ..writeln('')
+      ..writeln('  📊 Summary')
+      ..writeln('  ${'─' * 40}')
+      ..writeln('  Path:        ${result.scannedPath}')
+      ..writeln('  Total size:  ${SizeFormatter.format(tree.totalSize)}')
+      ..writeln('  Files:       ${tree.fileCount}')
+      ..writeln('  Directories: ${tree.dirCount}')
+      ..writeln('  Time:        ${_formatElapsed(elapsed)}')
+      ..writeln('  Scan ID:     ${result.scan.id}')
+      ..writeln('  Status:      ${tree.isPartial ? 'interrupted' : 'complete'}');
+    if (result.isMerged) {
+      stdout.writeln('  Merged into: ${result.scan.rootPath}');
+    } else {
+      for (final note in ScanNotes.describe(result.scan)) {
+        stdout.writeln('  $note');
+      }
+    }
+    for (final path in tree.unreadableSamples) {
+      stderr.writeln('    ⚠️  Cannot read $path');
+    }
+    final more = tree.unreadableDirs - tree.unreadableSamples.length;
+    if (more > 0) stderr.writeln('    ... and $more more');
+    stdout.writeln('');
   }
 
   Duration? _parseDuration(String input) {

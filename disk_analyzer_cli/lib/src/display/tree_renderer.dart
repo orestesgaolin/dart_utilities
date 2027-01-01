@@ -35,7 +35,15 @@ class TreeRenderer {
           : '0.0';
       final bar = _buildBar(entry.size, totalSize);
 
-      buf.writeln('$prefix$icon ${entry.name.padRight(30)} $size  $bar  $pct%');
+      final marker = entry.isDuplicate
+          ? '  (duplicate, counted elsewhere)'
+          : entry.isUnreadable
+          ? '  (no permission)'
+          : '';
+
+      buf.writeln(
+        '$prefix$icon ${entry.name.padRight(30)} $size  $bar  $pct%$marker',
+      );
     }
 
     if (remaining > 0) {
@@ -53,6 +61,7 @@ class TreeRenderer {
     required int fileCount,
     required int dirCount,
     required DateTime scannedAt,
+    List<String> notes = const [],
   }) {
     final buf = StringBuffer();
     buf.writeln('');
@@ -61,7 +70,10 @@ class TreeRenderer {
     buf.writeln('  Total size:  ${SizeFormatter.format(totalSize)}');
     buf.writeln('  Files:       $fileCount');
     buf.writeln('  Directories: $dirCount');
-    buf.writeln('  Scanned at:  ${_formatDate(scannedAt)}');
+    for (final note in notes) {
+      buf.writeln('  $note');
+    }
+    buf.writeln('  Scanned at:  ${'$scannedAt'.substring(0, 19)}');
     buf.writeln('  ${'─' * 60}');
     buf.writeln('');
     return buf.toString();
@@ -83,11 +95,4 @@ class TreeRenderer {
     final filled = (ratio * _barWidth).round().clamp(0, _barWidth);
     return _barFull * filled + _barEmpty * (_barWidth - filled);
   }
-
-  static String _formatDate(DateTime dt) {
-    return '${dt.year}-${_pad(dt.month)}-${_pad(dt.day)} '
-        '${_pad(dt.hour)}:${_pad(dt.minute)}:${_pad(dt.second)}';
-  }
-
-  static String _pad(int n) => n.toString().padLeft(2, '0');
 }
