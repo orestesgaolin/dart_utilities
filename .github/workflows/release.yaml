@@ -31,6 +31,7 @@ jobs:
       executable_name: ${{ steps.package_config.outputs.executable_name }}
       build_mode: ${{ steps.package_config.outputs.build_mode }}
       build_matrix: ${{ steps.package_config.outputs.build_matrix }}
+      check_command: ${{ steps.package_config.outputs.check_command }}
       tag_name: ${{ steps.tag_check.outputs.tag_name }}
       version: ${{ steps.version_pubspec.outputs.version }}
 
@@ -76,6 +77,7 @@ jobs:
               echo "package_dir=disk_analyzer_cli" >> "$GITHUB_OUTPUT"
               echo "executable_name=disk_analyzer_cli" >> "$GITHUB_OUTPUT"
               echo "build_mode=bundle" >> "$GITHUB_OUTPUT"
+              echo 'check_command=disk_analyzer_cli scan lib | grep "Scan complete"' >> "$GITHUB_OUTPUT"
               echo 'build_matrix={"include":[{"os":"ubuntu-latest","artifact_name":"disk_analyzer_cli_linux_x64"},{"os":"windows-latest","artifact_name":"disk_analyzer_cli_windows_x64"},{"os":"macos-latest","artifact_name":"disk_analyzer_cli_macos_arm64"}]}' >> "$GITHUB_OUTPUT"
               ;;
             git_chain)
@@ -127,37 +129,44 @@ jobs:
           fi
           echo "✅ Release version: ${{ steps.version_pubspec.outputs.version }}"
 
-      - name: Get latest tag
+      # A tag without a published release is fine: it was pushed by hand, or an
+      # earlier run failed after creating it. The release is then completed.
+      - name: Check for an existing tag and release
+        id: tag_check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG_NAME="${{ inputs.package }}-v${{ steps.version_pubspec.outputs.version }}"
+          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+
+          if git rev-parse --quiet --verify "refs/tags/$TAG_NAME" > /dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "ℹ️ Tag $TAG_NAME already exists and will be used"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "✅ Tag $TAG_NAME does not exist"
+          fi
+
+          RELEASE=$(gh release view "$TAG_NAME" --json isDraft --jq 'if .isDraft then "draft" else "published" end' || echo "none")
+          echo "release=$RELEASE" >> "$GITHUB_OUTPUT"
+          echo "GitHub release: $RELEASE"
+          if [ "$RELEASE" == "published" ]; then
+            echo "ERROR: $TAG_NAME is already released!"
+            echo "Please update the version before releasing ${{ inputs.package }}"
+            exit 1
+          fi
+
+      - name: Get previous tag
         id: latest_tag
         run: |
           PACKAGE="${{ inputs.package }}"
-          LATEST_TAG=$(git tag -l "$PACKAGE-v*" | sort -V | tail -n 1)
+          LATEST_TAG=$(git tag -l "$PACKAGE-v*" | grep -vxF "${{ steps.tag_check.outputs.tag_name }}" | sort -V | tail -n 1)
           if [ -z "$LATEST_TAG" ]; then
             echo "No previous tags found for $PACKAGE, using initial commit"
             LATEST_TAG=$(git rev-list --max-parents=0 HEAD)
           fi
           echo "latest_tag=$LATEST_TAG" >> "$GITHUB_OUTPUT"
           echo "Latest tag: $LATEST_TAG"
-
-      - name: Check if tag already exists
-        id: tag_check
-        run: |
-          TAG_NAME="${{ inputs.package }}-v${{ steps.version_pubspec.outputs.version }}"
-          if git tag -l | grep -q "^$TAG_NAME$"; then
-            echo 'exists=true' >> "$GITHUB_OUTPUT"
-            echo "❌ Tag $TAG_NAME already exists"
-          else
-            echo 'exists=false' >> "$GITHUB_OUTPUT"
-            echo "✅ Tag $TAG_NAME does not exist"
-          fi
-          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
-
-      - name: Fail if tag exists
-        if: steps.tag_check.outputs.exists == 'true'
-        run: |
-          echo "ERROR: Tag ${{ steps.tag_check.outputs.tag_name }} already exists!"
-          echo "Please update the version before releasing ${{ inputs.package }}"
-          exit 1
 
       - name: Check if version already in CHANGELOG.md
         id: changelog_present
@@ -258,7 +267,7 @@ jobs:
         run: git push origin main
 
       - name: Create and push tag
-        if: ${{ !inputs.dry_run }}
+        if: ${{ !inputs.dry_run && steps.tag_check.outputs.exists == 'false' }}
         run: |
           TAG_NAME="${{ steps.tag_check.outputs.tag_name }}"
           git tag -a "$TAG_NAME" -m "Release $TAG_NAME"
@@ -266,7 +275,7 @@ jobs:
           echo "✅ Created and pushed tag: $TAG_NAME"
 
       - name: Create GitHub Release
-        if: ${{ !inputs.dry_run }}
+        if: ${{ !inputs.dry_run && steps.tag_check.outputs.release == 'none' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -285,7 +294,8 @@ jobs:
           echo "🔍 DRY RUN SUMMARY:"
           echo "- Package: ${{ steps.package_config.outputs.package_dir }}"
           echo "- Version: ${{ steps.version_pubspec.outputs.version }}"
-          echo "- Tag that would be created: ${{ steps.tag_check.outputs.tag_name }}"
+          echo "- Tag: ${{ steps.tag_check.outputs.tag_name }} (exists: ${{ steps.tag_check.outputs.exists }})"
+          echo "- GitHub release: ${{ steps.tag_check.outputs.release }}"
           echo "- Latest tag found: ${{ steps.latest_tag.outputs.latest_tag }}"
           if [ "${{ steps.changelog_present.outputs.present }}" == "true" ]; then
             echo "- Version already in CHANGELOG.md, generation skipped (existing section used for release notes)"
@@ -307,6 +317,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.release.outputs.tag_name }}
 
       - name: Setup Dart
         uses: dart-lang/setup-dart@v1
@@ -335,6 +347,15 @@ jobs:
         run: |
           cd "${{ needs.release.outputs.package_dir }}"
           dart build cli --target "bin/${{ needs.release.outputs.executable_name }}.dart" --output "build/${{ matrix.artifact_name }}"
+
+      # The release stays a draft if this fails on any system.
+      - name: Check that the bundle works
+        if: ${{ needs.release.outputs.check_command != '' }}
+        shell: bash
+        run: |
+          cd "${{ needs.release.outputs.package_dir }}"
+          PATH="$PWD/build/${{ matrix.artifact_name }}/bundle/bin:$PATH"
+          ${{ needs.release.outputs.check_command }}
 
       - name: Upload bundle artifact
         if: ${{ needs.release.outputs.build_mode == 'bundle' }}
